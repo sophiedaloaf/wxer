@@ -1,0 +1,712 @@
+// Drives the 3D volume through time.
+//
+// Keeps a few Level II volumes loaded around the display time, prepares the
+// selected field for each (worker), estimates storm motion between consecutive
+// volumes, and every animation frame decides what the renderer shows:
+//
+// - smooth motion off: the latest volume at or before the display time
+// - smooth motion on, archive: the two volumes bracketing the display time,
+//   each advected toward it along the motion field and blended
+//   (motion-compensated interpolation); past the last loaded volume, it is
+//   extrapolated forward
+// - smooth motion on, live: the latest volume extrapolated to the current
+//   time, morphing into the next real scan when it arrives
+//
+// The renderer only re-marches when the picture would visibly change, so in
+// real time (where storms move a pixel every few seconds) it costs little.
+
+import type { VolumeLayer, VolumeSource, Slot, VolumeStyle } from '../render/VolumeLayer.ts';
+import type { Level2Loader, VolumeKey } from './loader.ts';
+import type { Moment, Volume } from './parse.ts';
+import type { Composite, MixResult, MotionField } from './prep.ts';
+import type { PrepClient } from './prepClient.ts';
+
+export interface PlayerHooks {
+  /** loading progress: null hides the bar */
+  progress(frac: number | null, label?: string): void;
+  status(text: string): void;
+  /** the volume with the most weight on screen changed */
+  shown(vol: Volume): void;
+}
+
+interface Base {
+  ref: Uint8Array;
+  top: number;
+  comp: Composite;
+}
+
+interface Entry {
+  key: string;
+  listTime: number;
+  size: number;
+  vol?: Volume;
+  refTime: number;
+  loading?: Promise<void>;
+  failed?: string;
+  base?: Base;
+  basing?: Promise<Base>;
+  srcs: Map<string, VolumeSource>;
+  /** raw moments were freed; reload before preparing another field */
+  compacted?: boolean;
+  preparing: Map<string, Promise<void>>;
+  used: number;
+}
+
+/** Two consecutive scans a→b, extrapolated past b by e (w = 1 + e). */
+interface Trend {
+  a: Entry;
+  b: Entry;
+  m: MotionField;
+  e: number;
+}
+/** How far past the latest scan the growth/decay trend is carried (fraction of the a→b change). */
+const TREND_MAX = 0.6;
+/** Live clouds: when a new scan lands, the trend first relaxes back to the last real scan. */
+const TREND_RELAX_MS = 700;
+
+interface SingleCfg {
+  e: Entry;
+  m: MotionField | null;
+  id: string;
+}
+
+const MAX_ENTRIES = 4;
+const MAX_ENTRIES_PLAYING = 9;
+const MAX_DT_MIN = 20;
+
+export class VolumePlayer {
+  private layer: VolumeLayer;
+  private loader: Level2Loader;
+  private prep: PrepClient;
+  private hooks: PlayerHooks;
+
+  private site = '';
+  private list: VolumeKey[] = [];
+  private entries = new Map<string, Entry>();
+  private motions = new Map<string, MotionField>();
+  private motionPending = new Map<string, Promise<void>>();
+
+  field = 'ref';
+  /** cloud base for the mix product (km above ground) */
+  baseKm = 1.2;
+  smooth = true;
+  active = false;
+
+  // clock
+  private target = 0;
+  private live = false;
+  private playing = false;
+  private tweenFrom = 0;
+  private tweenStart = 0;
+  private tweenMs = 0;
+  private instant = true;
+
+  // what is on screen
+  private lastSingle: SingleCfg | null = null;
+  private morph: { from: SingleCfg; start: number; dur: number; trend: Trend | null } | null = null;
+  /** live clouds: growth/decay extrapolation currently shown, and when it started */
+  private lastTrend: Trend | null = null;
+  private trendAt = 0;
+  private pairId = '';
+  private pairAt = 0;
+  private pushed = { id: '', dt0: NaN, dt1: NaN, w: NaN };
+  private primaryKey = '';
+  private raf = 0;
+  private lastStatus = 0;
+
+  /** km per CSS pixel at the current zoom, for deciding when motion is visible */
+  kmPerPx = 0.5;
+  private lastAnim = 0;
+
+  constructor(layer: VolumeLayer, loader: Level2Loader, prep: PrepClient, hooks: PlayerHooks) {
+    this.layer = layer;
+    this.loader = loader;
+    this.prep = prep;
+    this.hooks = hooks;
+  }
+
+  get primary(): Volume | undefined {
+    return this.entries.get(this.primaryKey)?.vol;
+  }
+
+  start() {
+    this.active = true;
+    this.instant = true;
+    cancelAnimationFrame(this.raf);
+    const loop = () => {
+      this.raf = requestAnimationFrame(loop);
+      this.frame();
+    };
+    this.raf = requestAnimationFrame(loop);
+  }
+
+  stop() {
+    this.active = false;
+    cancelAnimationFrame(this.raf);
+    this.entries.clear();
+    this.motions.clear();
+    this.motionPending.clear();
+    this.list = [];
+    this.site = '';
+    this.lastSingle = null;
+    this.morph = null;
+    this.pairId = '';
+    this.primaryKey = '';
+    this.pushed = { id: '', dt0: NaN, dt1: NaN, w: NaN };
+    this.layer.setSlots([]);
+    this.hooks.progress(null);
+  }
+
+  setList(site: string, list: VolumeKey[]) {
+    if (site !== this.site) {
+      this.entries.clear();
+      this.motions.clear();
+      this.motionPending.clear();
+      this.lastSingle = null;
+      this.morph = null;
+      this.pairId = '';
+      this.primaryKey = '';
+      this.instant = true;
+      this.layer.setSlots([]);
+      this.pushed.id = '';
+    }
+    this.site = site;
+    this.list = list;
+    this.schedule();
+  }
+
+  /** Display time. live: follow the wall clock. tweenMs: glide there (playback). */
+  setClock(target: number, opts: { live: boolean; playing: boolean; tweenMs?: number }) {
+    const now = performance.now();
+    const cur = this.displayTime(now);
+    this.live = opts.live;
+    this.playing = opts.playing;
+    if (opts.tweenMs && opts.playing && Math.abs(target - cur) < 30 * 60000) {
+      this.tweenFrom = cur;
+      this.tweenStart = now;
+      this.tweenMs = opts.tweenMs;
+    } else {
+      this.tweenMs = 0;
+      if (!opts.live && Math.abs(target - this.target) > 1000) this.instant = true;
+    }
+    this.target = target;
+    this.schedule();
+  }
+
+  setField(field: string) {
+    if (field === this.field) return;
+    this.field = field;
+    this.instant = true;
+    this.lastSingle = null;
+    this.morph = null;
+    this.pushed.id = '';
+    this.schedule();
+  }
+
+  setBase(km: number) {
+    if (km === this.baseKm) return;
+    this.baseKm = km;
+    if (this.field === 'mix') {
+      this.pushed.id = '';
+      this.schedule();
+    }
+  }
+
+  setSmooth(on: boolean) {
+    this.smooth = on;
+    this.instant = true;
+    this.morph = null;
+    this.pushed.id = '';
+    this.schedule();
+  }
+
+  style(s: VolumeStyle) {
+    this.layer.setStyle(s);
+  }
+
+  // ---------------------------------------------------------------------------
+
+  private fieldKey() {
+    return this.field === 'mix' ? `mix@${this.baseKm.toFixed(2)}` : this.field;
+  }
+
+  private displayTime(now = performance.now()) {
+    if (this.live) return Date.now();
+    if (this.tweenMs > 0) {
+      const f = Math.min(1, (now - this.tweenStart) / this.tweenMs);
+      return this.tweenFrom + (this.target - this.tweenFrom) * f;
+    }
+    return this.target;
+  }
+
+  /** Index in the list of the latest volume starting at or before t. */
+  private indexAt(t: number) {
+    let i = -1;
+    for (let k = 0; k < this.list.length; k++) if (this.list[k].time <= t) i = k;
+    return i;
+  }
+
+  /** Keys to have ready, most important first. */
+  private wanted(): string[] {
+    const L = this.list;
+    if (!L.length) return [];
+    if (this.live) {
+      const i = L.length - 1;
+      return [L[i], L[i - 1]].filter(Boolean).map((v) => v.key);
+    }
+    const T = this.displayTime();
+    // volumes are named by start time; the scan centre is ~2.5 min later
+    let i = this.indexAt(T - 150000 + 90000);
+    if (i < 0) i = 0;
+    if (!this.smooth) return [L[i].key];
+    const out = [L[i], L[i + 1]];
+    if (this.playing) {
+      // playback: prefetch the next volumes not yet ready, in loop order; over a
+      // couple of loops the whole window ends up cached
+      const fk = this.fieldKey();
+      let added = 0;
+      for (let k = 2; k < L.length && added < 3; k++) {
+        const v = L[(i + k) % L.length];
+        out.push(v);
+        if (!this.entries.get(v.key)?.srcs.has(fk)) added++;
+      }
+    }
+    if (!L[i + 1]) out.push(L[i - 1]);
+    return out.filter(Boolean).map((v) => v.key);
+  }
+
+  private schedule() {
+    if (!this.active || !this.site) return;
+    const want = this.wanted();
+    const now = performance.now();
+    for (const k of want) {
+      let e = this.entries.get(k);
+      if (!e) {
+        const v = this.list.find((x) => x.key === k)!;
+        e = { key: k, listTime: v.time, size: v.size, refTime: v.time + 150000, srcs: new Map(), preparing: new Map(), used: now };
+        this.entries.set(k, e);
+      }
+      e.used = now;
+    }
+    // evict the least recently wanted
+    // cloud volumes are ~50 MB each: cache fewer of them
+    const max = this.playing ? (this.field === 'mix' ? 6 : MAX_ENTRIES_PLAYING) : MAX_ENTRIES;
+    if (this.entries.size > max) {
+      const keep = new Set([
+        ...want,
+        this.primaryKey,
+        this.lastSingle?.e.key,
+        this.morph?.from.e.key,
+        this.lastTrend?.a.key,
+        this.morph?.trend?.a.key,
+      ]);
+      // never drop a volume that is still on its way: the download would be wasted
+      const busy = (e: Entry) => (e.loading && !e.vol && !e.failed) || e.preparing.size > 0;
+      // queued-but-not-started entries cost nothing to recreate: drop those first
+      const idle = (e: Entry) => !e.vol && !e.loading;
+      for (const e of [...this.entries.values()]) if (this.entries.size > max && idle(e) && e.key !== want[0] && e.key !== want[1]) this.entries.delete(e.key);
+      let victims = [...this.entries.values()].filter((e) => !keep.has(e.key) && !busy(e));
+      if (this.playing && this.list.length) {
+        // looping playback: drop the volume needed furthest in the future (LRU would
+        // always drop the one needed next)
+        const n = this.list.length;
+        const cur = Math.max(0, this.list.findIndex((v) => v.key === want[0]));
+        const ahead = (e: Entry) => (this.list.findIndex((v) => v.key === e.key) - cur + n) % n;
+        victims.sort((a, b) => ahead(b) - ahead(a));
+      } else victims = victims.sort((a, b) => a.used - b.used);
+      for (const v of victims) {
+        if (this.entries.size <= max) break;
+        this.entries.delete(v.key);
+        for (const mk of [...this.motions.keys()]) if (mk.includes(v.key)) this.motions.delete(mk);
+      }
+    }
+    // load in priority order, two at a time
+    let inflight = [...this.entries.values()].filter((e) => e.loading && !e.vol).length;
+    for (const k of want) {
+      const e = this.entries.get(k);
+      if (!e || e.vol || e.loading || e.failed) continue;
+      if (inflight >= 2) break;
+      inflight++;
+      this.load(e, k === want[0]);
+    }
+    for (const e of this.entries.values()) if (e.vol) this.prepare(e);
+    // motion between consecutive wanted volumes (and the predecessor, for extrapolation)
+    const idx = want.map((k) => this.list.findIndex((v) => v.key === k)).filter((i) => i >= 0);
+    for (const i of idx) {
+      const a = this.list[i - 1]?.key;
+      const b = this.list[i]?.key;
+      const c = this.list[i + 1]?.key;
+      if (this.smooth) {
+        if (a && this.entries.get(a)) this.motionFor(a, b);
+        if (c && this.entries.get(c)) this.motionFor(b, c);
+      }
+    }
+  }
+
+  private load(e: Entry, primary: boolean) {
+    const mb = (e.size / 1e6).toFixed(1);
+    const site = this.site;
+    e.loading = this.loader
+      .load(site, e.key, (phase, frac) => {
+        if (!primary) return;
+        this.hooks.progress(phase === 'download' ? frac * 0.6 : 0.6 + frac * 0.25, phase === 'download' ? `Downloading ${mb} MB` : 'Decoding volume');
+      })
+      .then((vol) => {
+        if (site !== this.site) return;
+        e.vol = vol;
+        const tt = vol.tiltTimes.filter((t) => t > 0);
+        e.refTime = tt.length ? (tt[0] + tt[tt.length - 1]) / 2 : vol.time + 150000;
+        this.schedule();
+      })
+      .catch((err: Error) => {
+        e.failed = err.message;
+        if (primary) {
+          this.hooks.progress(null);
+          this.hooks.status(`Failed: ${err.message}`);
+        }
+      });
+  }
+
+  private ensureBase(e: Entry): Promise<Base> {
+    if (e.base) return Promise.resolve(e.base);
+    if (!e.basing) {
+      const v = e.vol!;
+      const m = v.moments.REF!;
+      e.basing = this.prep
+        .run<Base>({ op: 'base', ref: m.data, W: m.width, tilts: v.tilts, antKm: v.antennaM / 1000, maxRangeKm: v.maxRangeKm })
+        .then((b) => (e.base = b));
+    }
+    return e.basing;
+  }
+
+  private prepare(e: Entry) {
+    const fk = this.fieldKey();
+    if (e.srcs.has(fk) || e.preparing.has(fk)) return;
+    const v = e.vol!;
+    if (!v.moments.REF) return;
+    const field = this.field;
+    const need = field === 'vel' ? 'VEL' : field === 'zdr' ? 'ZDR' : field === 'cc' ? 'RHO' : field === 'mix' ? 'ZDR' : null;
+    if (e.compacted && need && !v.moments[need]) {
+      // freed earlier during playback: fetch again
+      e.vol = undefined;
+      e.loading = undefined;
+      e.compacted = false;
+      return;
+    }
+    const base = this.baseKm;
+    const isPrimary = () => this.wanted()[0] === e.key;
+    const p = this.ensureBase(e)
+      .then(async (b) => {
+        const site = { lat: v.lat, lon: v.lon, antKm: v.antennaM / 1000 };
+        const R = Math.min(v.maxRangeKm, 460);
+        const top = b.top + 1.5;
+        if (field === 'mix') {
+          if (isPrimary() && !e.srcs.size) this.hooks.progress(0.9, 'Building cloud volume');
+          const dop = v.moments.ZDR ?? v.moments.RHO;
+          const res = await this.prep.run<MixResult>({
+            op: 'mix',
+            input: {
+              ref: b.ref,
+              refW: v.moments.REF!.width,
+              dopW: dop?.width ?? 0,
+              tilts: v.tilts,
+              antKm: site.antKm,
+              site,
+              maxRangeKm: v.maxRangeKm,
+              time: e.refTime,
+              baseKm: base,
+              topKm: b.top,
+            },
+            zdrRaw: v.moments.ZDR?.data,
+            rhoRaw: v.moments.RHO?.data,
+          });
+          e.srcs.set(fk, { kind: 'cart', ...site, ...res });
+          return;
+        }
+        const moment: Moment = ({ ref: 'REF', vel: 'VEL', zdr: 'ZDR', cc: 'RHO' } as Record<string, Moment>)[field] ?? 'REF';
+        const mm = v.moments[moment] ?? v.moments.REF!;
+        const isRef = mm === v.moments.REF;
+        if (isPrimary() && !e.srcs.size) this.hooks.progress(0.9, 'Preparing');
+        const res = await this.prep.run<{ data: Uint8Array; occ: Uint8Array }>({
+          op: 'field',
+          m: isRef ? 'REF' : moment,
+          data: isRef ? b.ref : mm.data,
+          W: mm.width,
+          smooth: !isRef && moment !== 'VEL',
+          tilts: v.tilts,
+          antKm: site.antKm,
+          site,
+          R,
+          top,
+        });
+        e.srcs.set(fk, {
+          kind: 'polar',
+          ...site,
+          tilts: v.tilts,
+          data: isRef ? b.ref : res.data,
+          width: mm.width,
+          mask: b.ref,
+          maskWidth: v.moments.REF!.width,
+          occ: res.occ,
+          R,
+          top,
+        });
+      })
+      .catch((err: Error) => this.hooks.status(`Failed: ${err.message}`))
+      .then(() => this.compact(e))
+      .finally(() => {
+        e.preparing.delete(fk);
+        if (isPrimary()) this.hooks.progress(null);
+        this.pushed.id = '';
+      });
+    e.preparing.set(fk, p);
+  }
+
+  /**
+   * While playing, many volumes stay cached: free the raw moments the shown
+   * field no longer needs (reflectivity stays for cross-sections). A later
+   * switch to another field reloads the volume.
+   */
+  private compact(e: Entry) {
+    if (!this.playing || !e.vol || e.key === this.primaryKey) return;
+    const keep = this.field === 'vel' ? 'VEL' : this.field === 'zdr' ? 'ZDR' : this.field === 'cc' ? 'RHO' : null;
+    const m = e.vol.moments;
+    let dropped = false;
+    for (const k of ['VEL', 'ZDR', 'RHO'] as const)
+      if (k !== keep && m[k]) {
+        delete m[k];
+        dropped = true;
+      }
+    if (dropped) {
+      e.compacted = true;
+      this.loader.forget(e.key);
+    }
+  }
+
+  private motionFor(ka: string, kb: string) {
+    const mk = `${ka}|${kb}`;
+    if (this.motions.has(mk) || this.motionPending.has(mk)) return;
+    const a = this.entries.get(ka);
+    const b = this.entries.get(kb);
+    if (!a?.vol || !b?.vol) return;
+    const p = Promise.all([this.ensureBase(a), this.ensureBase(b)])
+      .then(async ([ba, bb]) => {
+        const dtMin = (b.refTime - a.refTime) / 60000;
+        if (dtMin <= 0.5 || dtMin > 20) return;
+        const m = await this.prep.run<MotionField>({ op: 'motion', a: ba.comp, b: bb.comp, dtMin });
+        this.motions.set(mk, m);
+        this.pushed.id = '';
+      })
+      .catch(() => {})
+      .finally(() => this.motionPending.delete(mk));
+    this.motionPending.set(mk, p);
+  }
+
+  private neighbour(e: Entry, d: -1 | 1) {
+    const i = this.list.findIndex((v) => v.key === e.key);
+    return this.list[i + d]?.key;
+  }
+
+  /** Best motion field to move a lone volume with. */
+  private motionOf(e: Entry): MotionField | null {
+    if (!this.smooth) return null;
+    const prev = this.neighbour(e, -1);
+    const next = this.neighbour(e, 1);
+    return (prev && this.motions.get(`${prev}|${e.key}`)) || (next && this.motions.get(`${e.key}|${next}`)) || null;
+  }
+
+  // ---------------------------------------------------------------------------
+  // per animation frame
+
+  private frame() {
+    if (!this.active) return;
+    const now = performance.now();
+    const T = this.displayTime(now);
+    const fk = this.fieldKey();
+    // volumes far from the display time (e.g. right after jumping to another date) are not shown
+    const ready = [...this.entries.values()]
+      .filter((e) => e.srcs.has(fk) && (this.live || Math.abs(e.refTime - T) < 30 * 60000))
+      .sort((a, b) => a.refTime - b.refTime);
+    if (!ready.length) {
+      // keep whatever is on screen until something is ready, unless it is from another time
+      if (this.layer.hasData && !this.live && !this.playing) {
+        const shown = this.entries.get(this.primaryKey);
+        if (!shown || Math.abs(shown.refTime - T) >= 30 * 60000) {
+          this.layer.setSlots([]);
+          this.pushed = { id: 'none', dt0: NaN, dt1: NaN, w: NaN };
+          this.lastSingle = null;
+          this.morph = null;
+        }
+      }
+      return;
+    }
+
+    const single = (e: Entry): SingleCfg => {
+      const m = this.motionOf(e);
+      return { e, m, id: `${e.key}|${m ? 'm' : '-'}` };
+    };
+    const dtOf = (e: Entry) => Math.max(-MAX_DT_MIN, Math.min(MAX_DT_MIN, (T - e.refTime) / 60000));
+
+    let slots: Slot[];
+    let w = 0;
+    let id: string;
+    let primary: Entry;
+
+    if (!this.smooth) {
+      // latest ready volume starting at or before the display time
+      let e = ready[0];
+      for (const r of ready) if (r.listTime <= T + 90000) e = r;
+      const want = this.wanted()[0];
+      const exact = ready.find((r) => r.key === want);
+      if (exact) e = exact;
+      slots = [{ src: e.srcs.get(fk)!, motion: null, dtMin: 0 }];
+      id = `s|${e.key}|${fk}`;
+      primary = e;
+      this.morph = null;
+      this.lastSingle = null;
+    } else {
+      let A: Entry | undefined;
+      let B: Entry | undefined;
+      if (this.live) {
+        // hold a new scan back until its motion is known, so it morphs in once, already moving
+        const latest = ready[ready.length - 1];
+        const moving = [...ready].reverse().find((e) => this.motionOf(e));
+        A = !this.motionOf(latest) && moving && this.motionPending.size ? moving : latest;
+      }
+      else {
+        for (const r of ready) if (r.refTime <= T) A = r;
+        B = ready.find((r) => r.refTime > T);
+      }
+      const pairM = A && B ? this.motions.get(`${A.key}|${B.key}`) : undefined;
+      if (A && B && pairM && this.neighbour(A, 1) === B.key) {
+        // motion-compensated interpolation between consecutive scans
+        const pid = `${A.key}|${B.key}`;
+        if (pid !== this.pairId) {
+          this.pairAt = this.lastSingle && !this.instant ? now : 0;
+          this.pairId = pid;
+        }
+        const raw = (T - A.refTime) / (B.refTime - A.refTime);
+        const ramp = this.pairAt ? Math.min(1, (now - this.pairAt) / 1000) : 1;
+        w = raw * ramp;
+        slots = [
+          { src: A.srcs.get(fk)!, motion: pairM, dtMin: dtOf(A) },
+          { src: B.srcs.get(fk)!, motion: pairM, dtMin: dtOf(B) },
+        ];
+        id = `p|${pid}|${fk}`;
+        primary = w < 0.5 ? A : B;
+        this.morph = null;
+        this.lastSingle = { e: w < 0.5 ? A : B, m: pairM, id: `${(w < 0.5 ? A : B).key}|m` };
+      } else {
+        this.pairId = '';
+        const cfg = single((A ?? B)!);
+        const trendOn = this.live && this.field === 'mix';
+        if (this.instant) this.morph = null;
+        else if (this.lastSingle && cfg.id !== this.lastSingle.id && this.lastSingle.e.srcs.has(fk))
+          // new scan (or newly available motion): morph from what was shown
+          this.morph = {
+            from: this.lastSingle,
+            start: now,
+            dur: this.live ? 2600 : 1200,
+            trend: trendOn && this.lastTrend?.a.srcs.has(fk) ? this.lastTrend : null,
+          };
+        this.lastSingle = cfg;
+        primary = cfg.e;
+        const slotOf = (e: Entry, m: MotionField | null): Slot => ({ src: e.srcs.get(fk)!, motion: m, dtMin: m ? dtOf(e) : 0 });
+        const to = slotOf(cfg.e, cfg.m);
+        const mo = this.morph;
+        const relax = mo?.trend ? TREND_RELAX_MS : 0;
+        if (mo && now - mo.start < mo.dur + relax) {
+          const el = now - mo.start;
+          if (mo.trend && el < relax) {
+            // the forecast growth eases back to the last real scan…
+            const p = el / relax;
+            const tr = mo.trend;
+            w = 1 + tr.e * (1 - p * p * (3 - 2 * p));
+            slots = [slotOf(tr.a, tr.m), slotOf(tr.b, tr.m)];
+            id = `r|${tr.a.key}|${tr.b.key}|${fk}`;
+          } else {
+            // …which then morphs into the new one
+            const p = (el - relax) / mo.dur;
+            w = p * p * (3 - 2 * p);
+            slots = [slotOf(mo.from.e, mo.from.m), to];
+            id = `m|${mo.from.id}|${cfg.id}|${fk}`;
+          }
+          this.lastTrend = null;
+          this.trendAt = 0;
+        } else {
+          this.morph = null;
+          // Live clouds keep evolving between scans: besides drifting with the storm
+          // motion, the change between the last two scans (growth, decay) is carried
+          // forward, so the next scan is approached rather than jumped to.
+          const prevKey = trendOn && cfg.m ? this.neighbour(cfg.e, -1) : undefined;
+          const prev = prevKey ? this.entries.get(prevKey) : undefined;
+          const pm = prev ? this.motions.get(`${prev.key}|${cfg.e.key}`) : undefined;
+          if (prev && pm && prev.srcs.has(fk) && cfg.e.refTime > prev.refTime) {
+            if (!this.trendAt) this.trendAt = now;
+            const r = Math.min(1, (now - this.trendAt) / 4000);
+            const span = cfg.e.refTime - prev.refTime;
+            const d = Math.max(0, (T - cfg.e.refTime) / span);
+            const e = TREND_MAX * (1 - Math.exp(-d)) * r * r * (3 - 2 * r);
+            slots = [slotOf(prev, pm), slotOf(cfg.e, pm)];
+            w = 1 + e;
+            id = `t|${prev.key}|${cfg.e.key}|${fk}`;
+            this.lastTrend = { a: prev, b: cfg.e, m: pm, e };
+          } else {
+            slots = [to];
+            id = `1|${cfg.id}|${fk}`;
+            this.lastTrend = null;
+            this.trendAt = 0;
+          }
+        }
+      }
+    }
+    this.instant = false;
+
+    // push to the renderer only when the change would be visible. Clouds are
+    // animated continuously instead (~30 fps): projection drift plus boiling edges,
+    // so they always look alive between scans.
+    const clouds = this.field === 'mix';
+    const animate = clouds && now - this.lastAnim >= 33;
+    if (animate) {
+      this.lastAnim = now;
+      this.layer.setTime(now / 1000);
+    }
+    const maxSpeed = Math.max(0.05, ...slots.map((s) => (s.motion ? s.motion.meanKmh / 60 : 0))) * 1.6; // km/min
+    const dtEps = clouds ? (animate ? 0 : Infinity) : (0.3 * this.kmPerPx) / maxSpeed;
+    const P = this.pushed;
+    const changed =
+      id !== P.id ||
+      Math.abs(w - P.w) > 0.004 ||
+      Math.abs((slots[0]?.dtMin ?? 0) - P.dt0) > dtEps ||
+      Math.abs((slots[1]?.dtMin ?? 0) - P.dt1) > dtEps;
+    if (changed) {
+      this.layer.setSlots(slots, w);
+      this.pushed = { id, w, dt0: slots[0]?.dtMin ?? 0, dt1: slots[1]?.dtMin ?? 0 };
+    }
+    if (primary.key !== this.primaryKey) {
+      this.primaryKey = primary.key;
+      if (primary.vol) this.hooks.shown(primary.vol);
+    }
+    if (changed || now - this.lastStatus > 1000) {
+      this.lastStatus = now;
+      this.hooks.status(this.describe(primary, T, slots));
+    }
+  }
+
+  private describe(primary: Entry, T: number, slots: Slot[]) {
+    const v = primary.vol!;
+    const hhmm = (t: number) => new Date(t).toISOString().slice(11, 16) + 'Z';
+    const parts = [`${v.tilts.length} tilts · scan ${hhmm(primary.refTime)}`];
+    if (this.smooth) {
+      const dt = (T - primary.refTime) / 60000;
+      if (slots.length === 2 && this.pairId) parts.push(`interpolated ${hhmm(T)}`);
+      else if (Math.abs(dt) >= 0.1 && slots.some((s) => s.motion)) parts.push(`${dt > 0 ? '+' : ''}${dt.toFixed(1)} min projected${this.lastTrend ? ' · evolving' : ''}`);
+      const m = slots.find((s) => s.motion)?.motion;
+      if (m && m.meanKmh > 2) {
+        const dirs = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'];
+        parts.push(`moving ${dirs[Math.round(m.dirDeg / 45) % 8]} ${Math.round(m.meanKmh / 1.852)} kt`);
+      } else if (!m) parts.push('estimating motion…');
+    }
+    return parts.join(' · ');
+  }
+}

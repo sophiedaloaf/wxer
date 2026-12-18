@@ -1,0 +1,358 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#121212" />
+    <title>WXER — NEXRAD Radar</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600&display=swap" rel="stylesheet" />
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%23151515'/><ellipse cx='16' cy='16' rx='10' ry='6.5' transform='rotate(-30 16 16)' fill='none' stroke='white' stroke-width='3'/></svg>" />
+  </head>
+  <body>
+    <div id="map"></div>
+    <div class="dots" aria-hidden="true"></div>
+
+    <!-- top bar -->
+    <header class="topbar">
+      <div class="tb-left">
+        <div class="logo" title="WXER">
+          <svg viewBox="0 0 32 32" width="26" height="26" aria-hidden="true">
+            <ellipse cx="16" cy="16" rx="11" ry="7" transform="rotate(-30 16 16)" fill="none" stroke="currentColor" stroke-width="3.2" />
+          </svg>
+        </div>
+        <nav class="tabs" id="source-seg" role="tablist">
+          <button data-v="mosaic" class="active">National</button>
+          <button data-v="site">Single Site</button>
+        </nav>
+      </div>
+
+      <div class="tb-center">
+        <div class="chip-row">
+          <button class="btn sq" id="chip-prev" title="Previous tilt / product">
+            <svg viewBox="0 0 24 24"><path d="M14.5 6 8.5 12l6 6" /></svg>
+          </button>
+          <div class="chip" id="chip">
+            <span id="title-main">National Mosaic</span>
+            <button class="chip-x" id="chip-x" title="Back to national view">
+              <svg viewBox="0 0 24 24"><path d="M7 7l10 10M17 7 7 17" /></svg>
+            </button>
+          </div>
+          <button class="btn sq" id="chip-next" title="Next tilt / product">
+            <svg viewBox="0 0 24 24"><path d="m9.5 6 6 6-6 6" /></svg>
+          </button>
+        </div>
+        <div class="subtitle" id="title-sub">Base Reflectivity</div>
+      </div>
+
+      <div class="tb-right">
+        <div class="search">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5" /><path d="m16 16 4 4" /></svg>
+          <input id="site-search" placeholder="Find a radar" autocomplete="off" spellcheck="false" />
+          <kbd>/</kbd>
+          <div id="search-results" class="search-results"></div>
+        </div>
+        <button class="btn primary" id="btn-share">
+          <svg viewBox="0 0 24 24"><path d="M12 15V4M7.5 8.5 12 4l4.5 4.5M5 14v4.5A1.5 1.5 0 0 0 6.5 20h11a1.5 1.5 0 0 0 1.5-1.5V14" /></svg>
+          Share
+        </button>
+      </div>
+    </header>
+
+    <!-- left rail: one panel open at a time -->
+    <nav class="rail" id="rail">
+      <button data-pane="products" title="Products">
+        <svg viewBox="0 0 24 24"><rect x="4" y="4" width="7" height="7" rx="2" /><rect x="13" y="4" width="7" height="7" rx="2" /><rect x="4" y="13" width="7" height="7" rx="2" /><rect x="13" y="13" width="7" height="7" rx="2" /></svg>
+      </button>
+      <button data-pane="layers" title="Layers & warnings">
+        <svg viewBox="0 0 24 24"><path d="m12 4 8.5 4.5L12 13 3.5 8.5z" /><path d="m3.5 12.5 8.5 4.5 8.5-4.5" /><path d="m3.5 16.5 8.5 4.5 8.5-4.5" /></svg>
+        <span class="count hidden" id="warn-count"></span>
+      </button>
+      <button data-pane="forecast" title="Forecast models">
+        <svg viewBox="0 0 24 24"><path d="M3 17c3-6 6-9 9-9s5 2 9-2" /><path d="M3 21h18" /><circle cx="12" cy="8" r="1.6" class="fill" /></svg>
+        <span class="count dotonly hidden" id="fc-dot"></span>
+      </button>
+      <button data-pane="volume" title="3D volume (V)">
+        <svg viewBox="0 0 24 24"><path d="M7 18.5a4.5 4.5 0 0 1-.6-9 6 6 0 0 1 11.5 1.6A3.8 3.8 0 0 1 17 18.5z" /><path d="M9 21.5v-3M12 21.5v-3M15 21.5v-3" /></svg>
+        <span class="count dotonly hidden" id="vol-dot"></span>
+      </button>
+      <span class="rail-sep"></span>
+      <button data-pane="help" title="Help & shortcuts">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5" /><path d="M9.6 9.5a2.5 2.5 0 1 1 3.4 2.3c-.6.3-1 .8-1 1.5v.4" /><circle cx="12" cy="16.8" r=".9" class="fill" /></svg>
+      </button>
+    </nav>
+
+    <aside class="flyout closed" id="flyout">
+      <div class="pane" id="pane-products">
+      <section class="node">
+          <div class="node-head"><span class="dot white"></span><span>Products</span><span class="node-meta" id="products-meta"></span></div>
+          <div class="node-body">
+            <div id="mosaic-products" class="product-list"></div>
+            <div id="site-products" class="product-list hidden"></div>
+          </div>
+        </section>
+      </div>
+      <div class="pane hidden" id="pane-layers">
+      <section class="node">
+          <div class="node-head"><span class="dot white"></span><span>Layers</span></div>
+          <div class="node-body">
+            <div class="toggles" id="toggles"></div>
+            <div class="row">
+              <span class="label">Opacity</span>
+              <input type="range" id="opacity" min="0.2" max="1" step="0.05" value="0.9" />
+            </div>
+            <div class="row">
+              <span class="label">Basemap</span>
+              <div class="mini-seg" id="basemap-seg">
+                <button data-v="satellite" class="active">Satellite</button>
+                <button data-v="light">Map</button>
+              </div>
+            </div>
+            <div class="row">
+              <span class="label" id="gfx-label" title="Graphics quality">Graphics</span>
+              <div class="mini-seg" id="gfx-seg">
+                <button data-v="auto" class="active" title="Pick from this machine's GPU, then adapt to the frame rate">Auto</button>
+                <button data-v="high">High</button>
+                <button data-v="balanced">Bal</button>
+                <button data-v="low" title="Lower render resolution, upscaled: for older or integrated GPUs">Low</button>
+              </div>
+            </div>
+            <label class="row check"><span class="label">3D terrain</span><input type="checkbox" id="t3d" /><span class="sw"></span></label>
+            <div class="row t3d-only hidden">
+              <span class="label">Exaggeration</span>
+              <div class="stepper" data-for="t3d-exag" data-min="1" data-max="4" data-step="0.5">
+                <button data-d="-1"><svg viewBox="0 0 24 24"><path d="M14 7l-5 5 5 5" /></svg></button>
+                <output id="t3d-exag-out">1.5×</output>
+                <button data-d="1"><svg viewBox="0 0 24 24"><path d="m10 7 5 5-5 5" /></svg></button>
+              </div>
+              <input type="range" id="t3d-exag" min="1" max="4" step="0.5" value="1.5" hidden />
+            </div>
+            <div class="row t3d-only hidden">
+              <span class="label">Radar height</span>
+              <div class="mini-seg" id="t3d-z">
+                <button data-v="beam" class="active" title="Each scan floats at its true beam height">Beam</button>
+                <button data-v="ground" title="Drape on the terrain">Ground</button>
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+      <div class="pane hidden" id="pane-forecast">
+      <section class="node">
+          <div class="node-head">
+            <span class="dot white"></span><span>Forecast Model</span>
+            <button class="tag-run" id="fc-run" title="Run the selected model">
+              <svg viewBox="0 0 24 24"><path d="M12 3v4M12 17v4M3 12h4M17 12h4M6 6l2.5 2.5M15.5 15.5 18 18M6 18l2.5-2.5M15.5 8.5 18 6" /></svg>
+              Run
+            </button>
+          </div>
+          <div class="node-body">
+            <div class="ports" id="model-seg">
+              <button data-v="nowcast" class="active"><span class="dot blue"></span>nowcast<span class="port-meta">0–2 h · in browser</span></button>
+              <button data-v="hrrr"><span class="dot pink"></span>hrrr<span class="port-meta">0–18 h · NOAA</span></button>
+            </div>
+            <div id="fc-nowcast" class="fc-body">
+              <div class="row">
+                <span class="label">Lead time</span>
+                <div class="stepper" data-for="nc-lead" data-min="15" data-max="120" data-step="15">
+                  <button data-d="-1"><svg viewBox="0 0 24 24"><path d="M14 7l-5 5 5 5" /></svg></button>
+                  <output id="nc-lead-out">60 min</output>
+                  <button data-d="1"><svg viewBox="0 0 24 24"><path d="m10 7 5 5-5 5" /></svg></button>
+                </div>
+                <input type="range" id="nc-lead" min="15" max="120" step="15" value="60" hidden />
+              </div>
+              <label class="row check"><span class="label">Growth / decay</span><input type="checkbox" id="nc-trend" checked /><span class="sw"></span></label>
+              <label class="row check"><span class="label">Motion vectors</span><input type="checkbox" id="nc-vectors" checked /><span class="sw"></span></label>
+            </div>
+            <div id="fc-hrrr" class="fc-body hidden">
+              <div class="row">
+                <span class="label">Horizon</span>
+                <div class="stepper" data-for="hrrr-hours" data-min="1" data-max="18" data-step="1">
+                  <button data-d="-1"><svg viewBox="0 0 24 24"><path d="M14 7l-5 5 5 5" /></svg></button>
+                  <output id="hrrr-hours-out">6 h</output>
+                  <button data-d="1"><svg viewBox="0 0 24 24"><path d="m10 7 5 5-5 5" /></svg></button>
+                </div>
+                <input type="range" id="hrrr-hours" min="1" max="18" step="1" value="6" hidden />
+              </div>
+              <div class="row"><span class="label">Resolution</span><span class="value">3 km · 15 min</span></div>
+            </div>
+            <div class="progress hidden" id="fc-progress"><div></div></div>
+            <div id="fc-summary" class="fc-summary"></div>
+            <div class="fc-foot">
+              <span class="pill" id="fc-state">Off</span>
+              <button class="link" id="fc-clear">Clear</button>
+            </div>
+          </div>
+        </section>
+      </div>
+      <div class="pane hidden" id="pane-volume">
+        <section class="node">
+          <div class="node-head">
+            <span class="dot white"></span><span>3D Volume</span>
+            <span class="node-meta" id="vol-meta">Level II</span>
+          </div>
+          <div class="node-body">
+            <label class="row check"><span class="label">Volumetric radar</span><input type="checkbox" id="vol-on" /><span class="sw"></span></label>
+            <div class="ports" id="vol-field">
+              <button data-v="ref" class="active"><span class="dot yellow"></span>reflectivity<span class="port-meta">storm cores</span></button>
+              <button data-v="vel"><span class="dot green"></span>velocity<span class="port-meta">inbound / outbound</span></button>
+              <button data-v="zdr"><span class="dot blue"></span>zdr<span class="port-meta">updraft columns</span></button>
+              <button data-v="cc"><span class="dot pink"></span>correlation<span class="port-meta">debris · melting layer</span></button>
+              <button data-v="mix"><span class="dot white"></span>clouds<span class="port-meta">all products · realistic</span></button>
+            </div>
+            <div class="row">
+              <span class="label" id="vol-th-label">Show ≥</span>
+              <div class="stepper" data-for="vol-th" data-min="0" data-max="60" data-step="5">
+                <button data-d="-1"><svg viewBox="0 0 24 24"><path d="M14 7l-5 5 5 5" /></svg></button>
+                <output id="vol-th-out">30 dBZ</output>
+                <button data-d="1"><svg viewBox="0 0 24 24"><path d="m10 7 5 5-5 5" /></svg></button>
+              </div>
+              <input type="range" id="vol-th" min="0" max="60" step="5" value="30" hidden />
+            </div>
+            <label class="row check" title="Advect each scan along the estimated storm motion: smooth interpolation between scans and a live projection until the next one arrives"><span class="label">Smooth motion</span><input type="checkbox" id="vol-smooth" checked /><span class="sw"></span></label>
+            <label class="row check hidden" id="vol-shadows-row" title="Shadows the clouds cast on the ground, from the sun's position at scan time"><span class="label">Cloud shadows</span><input type="checkbox" id="vol-shadows" checked /><span class="sw"></span></label>
+            <label class="row check"><span class="label">2D scan underneath</span><input type="checkbox" id="vol-floor" checked /><span class="sw"></span></label>
+            <div class="row" id="vol-mode-row">
+              <span class="label">Render</span>
+              <div class="mini-seg" id="vol-mode">
+                <button data-v="surface" class="active" title="Lit shells at the threshold with a solid core">Surface</button>
+                <button data-v="cloud" title="Translucent volume">Cloud</button>
+              </div>
+            </div>
+            <div class="row">
+              <span class="label">Opacity</span>
+              <input type="range" id="vol-density" min="0.2" max="3" step="0.05" value="1" />
+            </div>
+            <div class="row">
+              <span class="label">Vertical scale</span>
+              <div class="stepper" data-for="vol-exag" data-min="1" data-max="8" data-step="1">
+                <button data-d="-1"><svg viewBox="0 0 24 24"><path d="M14 7l-5 5 5 5" /></svg></button>
+                <output id="vol-exag-out">2×</output>
+                <button data-d="1"><svg viewBox="0 0 24 24"><path d="m10 7 5 5-5 5" /></svg></button>
+              </div>
+              <input type="range" id="vol-exag" min="1" max="8" step="1" value="2" hidden />
+            </div>
+            <div class="row">
+              <span class="label">Quality</span>
+              <div class="mini-seg" id="vol-quality">
+                <button data-v="0.35">Fast</button>
+                <button data-v="0.5" class="active">Balanced</button>
+                <button data-v="1">Sharp</button>
+              </div>
+            </div>
+            <div class="progress hidden" id="vol-progress"><div></div></div>
+            <div class="vol-actions">
+              <button class="btn" id="vol-xs"><svg viewBox="0 0 24 24"><path d="M4 20 20 4" /><circle cx="4" cy="20" r="2" class="fill" /><circle cx="20" cy="4" r="2" class="fill" /></svg>Cross-section</button>
+              <span class="vol-status" id="vol-status">Off</span>
+            </div>
+          </div>
+        </section>
+      </div>
+      <div class="pane hidden" id="pane-help">
+        <section class="node help" id="help">
+      <div class="node-head"><span class="dot white"></span><span>Shortcuts</span></div>
+      <dl>
+        <dt>Space</dt><dd>Play / pause</dd>
+        <dt>← →</dt><dd>Step frames</dd>
+        <dt>Home / End</dt><dd>First / latest</dd>
+        <dt>[ ]</dt><dd>Previous / next tilt</dd>
+        <dt>/</dt><dd>Search radars</dd>
+        <dt>H</dt><dd>Hide panels</dd>
+        <dt>3</dt><dd>3D terrain (or right-drag / two-finger drag to tilt)</dd>
+        <dt>V</dt><dd>3D volume</dd>
+        <dt>X</dt><dd>Draw a cross-section</dd>
+        <dt>I</dt><dd>Value readout under the cursor</dd>
+      </dl>
+      <p>Click any radar dot for its full Level III product suite at native resolution. While live, the sweep reveals each new scan as it arrives.</p>
+            </section>
+      </div>
+    </aside>
+
+    <!-- right tool column -->
+    <div class="tools">
+      <div class="tool-group glass">
+        <button class="btn sq" id="tool-zoom-in" title="Zoom in"><svg viewBox="0 0 24 24"><path d="M12 6v12M6 12h12" /></svg></button>
+        <button class="btn sq" id="tool-zoom-out" title="Zoom out"><svg viewBox="0 0 24 24"><path d="M6 12h12" /></svg></button>
+      </div>
+      <div class="tool-group glass">
+        <button class="btn sq" id="tool-fit" title="Fit view"><svg viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" /></svg></button>
+        <button class="btn sq" id="tool-3d" title="3D terrain (3)"><svg viewBox="0 0 24 24"><path d="m12 3 8 4.5v9L12 21l-8-4.5v-9z" /><path d="m4 7.5 8 4.5 8-4.5M12 12v9" /></svg></button>
+        <button class="btn sq" id="tool-probe" title="Value readout under the cursor (I)"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="6.5" /><path d="M12 2.5v4M12 17.5v4M2.5 12h4M17.5 12h4" /><circle cx="12" cy="12" r="1.3" class="fill" /></svg></button>
+        <button class="btn sq" id="btn-nearest" title="Nearest radar to me"><svg viewBox="0 0 24 24"><path d="m4 11 16-7-7 16-2-7z" /></svg></button>
+      </div>
+      <div class="tool-group glass">
+        <button class="btn sq" id="tool-clean" title="Hide panels (H)"><svg viewBox="0 0 24 24"><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12Z" /><circle cx="12" cy="12" r="3" /></svg></button>
+      </div>
+    </div>
+
+    <div id="xsec" class="xsec hidden">
+      <div class="xsec-head">
+        <span class="dot pink"></span><span id="xsec-title">Cross-section</span>
+        <span class="node-meta" id="xsec-meta"></span>
+        <span class="xsec-read" id="xsec-read"></span>
+        <button class="btn sq" id="xsec-close" title="Close cross-section"><svg viewBox="0 0 24 24"><path d="M7 7l10 10M17 7 7 17" /></svg></button>
+      </div>
+      <canvas id="xsec-canvas"></canvas>
+    </div>
+    <div id="inspector" class="inspector hidden"></div>
+    <div id="toast" class="toast hidden"></div>
+    <div class="stats left" id="stats-left"></div>
+
+    <!-- bottom: floating player, split into related islands -->
+    <footer id="timeline" class="player-zone">
+      <div class="player-head">
+        <div class="tl-clockrow">
+          <span id="tl-clock">--:--</span>
+          <span id="tl-date"></span>
+          <span id="tl-badge" class="badge">Observed</span>
+        </div>
+        <div class="tl-sub">
+          <span id="dock-label">Timeline</span>
+          <span id="tl-age"></span>
+          <span id="tl-status"></span>
+        </div>
+      </div>
+      <div class="player-row">
+        <div class="player glass">
+          <button id="btn-prev" class="pbtn extra" title="Previous frame (←)"><svg viewBox="0 0 24 24"><path d="M7 6v12M18 6l-8 6 8 6z" /></svg></button>
+          <button id="btn-play" class="pbtn play" title="Play / pause (space)"><svg viewBox="0 0 24 24"><path class="fill" d="M8 5.5v13l10.5-6.5z" /></svg></button>
+          <button id="btn-next" class="pbtn extra" title="Next frame (→)"><svg viewBox="0 0 24 24"><path d="M17 6v12M6 6l8 6-8 6z" /></svg></button>
+          <div class="tl-track" id="tl-track">
+            <div class="tl-ticks" id="tl-ticks"></div>
+            <div class="tl-now" id="tl-now"></div>
+            <div class="tl-thumb" id="tl-thumb"></div>
+          </div>
+          <button id="btn-live" class="live active" title="Jump to live">Live</button>
+        </div>
+        <div class="player-opts glass">
+          <label class="opt" title="History length">
+            <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8" /><path d="M12 8v4l2.5 2" /></svg>
+            <select id="tl-range">
+              <option value="0.5">30m</option>
+              <option value="1" selected>1h</option>
+              <option value="2">2h</option>
+              <option value="4">4h</option>
+              <option value="8">8h</option>
+            </select>
+          </label>
+          <label class="opt" title="Playback speed">
+            <svg viewBox="0 0 24 24"><path d="M5 17a8 8 0 1 1 14 0" /><path d="m12 13 3.5-4" /></svg>
+            <select id="tl-speed">
+              <option value="3">0.5×</option>
+              <option value="6" selected>1×</option>
+              <option value="12">2×</option>
+            </select>
+          </label>
+          <label class="opt date" title="Browse the archive (your local time)">
+            <svg viewBox="0 0 24 24"><rect x="4" y="5.5" width="16" height="14" rx="2.5" /><path d="M4 10h16M8.5 3.5v4M15.5 3.5v4" /></svg>
+            <input type="datetime-local" id="tl-archive" />
+          </label>
+        </div>
+      </div>
+    </footer>
+    <div id="legend" class="legend glass"></div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
