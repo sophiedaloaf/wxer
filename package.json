@@ -1,27 +1,68 @@
 {
   "name": "wxer",
   "version": "1.0.0",
-  "description": "",
-  "main": "index.js",
+  "description": "WXER \u2014 NEXRAD radar viewer",
+  "main": "electron/main.js",
   "scripts": {
     "test": "echo \"Error: no test specified\" && exit 1",
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "electron:dev": "node scripts/electron-dev.mjs",
+    "electron": "npm run build && electron .",
+    "dist": "npm run build && electron-builder",
+    "dist:mac": "npm run build && electron-builder --mac",
+    "dist:win": "npm run build && electron-builder --win"
   },
   "keywords": [],
   "author": "",
   "license": "ISC",
   "type": "module",
-  "dependencies": {
-    "@types/earcut": "^3.0.0",
-    "earcut": "^3.2.5",
-    "jsfive": "^0.4.2",
-    "maplibre-gl": "^6.22.0"
-  },
   "devDependencies": {
+    "@types/earcut": "^3.0.0",
     "@types/geojson": "^7946.0.16",
+    "earcut": "^3.2.5",
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.0",
+    "jsfive": "^0.4.2",
+    "maplibre-gl": "^6.22.0",
     "typescript": "^7.1.2",
     "vite": "^8.4.4"
+  },
+  "productName": "WXER",
+  "build": {
+    "appId": "app.wxer.radar",
+    "productName": "WXER",
+    "directories": {
+      "output": "release",
+      "buildResources": "build"
+    },
+    "files": [
+      "dist/**",
+      "electron/**",
+      "package.json"
+    ],
+    "mac": {
+      "category": "public.app-category.weather",
+      "target": [
+        "dmg"
+      ],
+      "darkModeSupport": true
+    },
+    "win": {
+      "target": [
+        "nsis"
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true
+    },
+    "linux": {
+      "target": [
+        "AppImage"
+      ],
+      "category": "Science"
+    }
   }
 }

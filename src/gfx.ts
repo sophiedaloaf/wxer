@@ -6,7 +6,7 @@
 // 3060", "Intel(R) Iris(TM) Plus"). That picks a starting tier; from there the heavy
 // passes (the ocean's shading) adapt their resolution to measured frame times.
 
-export type GfxTier = 'high' | 'balanced' | 'low';
+export type GfxTier = 'high' | 'balanced' | 'low' | 'ultra';
 export type GfxSetting = 'auto' | GfxTier;
 
 export interface GfxProfile {
@@ -39,9 +39,11 @@ export function guessTier(name: string): GfxTier {
   const n = name.toLowerCase();
   // software rendering, phone/tablet GPUs, older integrated graphics
   if (/swiftshader|llvmpipe|software|mali|adreno|powervr|apple gpu|intel.*(hd|uhd|iris)/.test(n)) return 'low';
-  // Apple silicon: the base chips of the first generations are fine but not roomy
+  // Apple silicon: the base M1 and M2 (7–10 GPU cores) drawing a retina canvas spent
+  // 60–90 ms a frame panning on Balanced with the clouds on (measured on an M1 Air):
+  // they start on Low. Ultra performance stays a choice the user makes.
   const m = /apple m(\d+)( pro| max| ultra)?/.exec(n);
-  if (m) return m[2] || +m[1] >= 3 ? 'high' : 'balanced';
+  if (m) return m[2] || +m[1] >= 3 ? 'high' : 'low';
   if (/nvidia|geforce|rtx|quadro|radeon (rx|pro)|arc a/.test(n)) return 'high';
   return 'balanced';
 }
@@ -57,6 +59,12 @@ export function profile(tier: GfxTier): GfxProfile {
       // a retina canvas has 4× the pixels of a 1× one: draw the map at ~1.25× and let
       // the browser upscale; the ocean shades at a fraction of that and upsamples again
       return { tier, pixelRatio: Math.min(dpr, 1.25), ocean: { scale: 0.4, min: 0.25, max: 0.5, fps: 24, still: 0.75 } };
+    case 'ultra':
+      // Ultra performance: every feature, at the least it can cost. The map draws at 1×
+      // (a quarter of a retina screen's pixels), the sea shades at a third of that, the
+      // clouds are a lit 2D sheet zoomed out and a coarse, lighter volume close in (see
+      // CloudLayer.lite), the buildings render small and upscale
+      return { tier, pixelRatio: Math.min(dpr, 1), ocean: { scale: 0.32, min: 0.22, max: 0.42, fps: 20, still: 0.5 } };
   }
 }
 

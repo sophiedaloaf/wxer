@@ -10,6 +10,27 @@ npm run build    # static site in dist/
 
 No API keys or backend. Every data source is public, and all but one allow cross-origin requests. The exception is live flights (adsb.fi), which the dev and preview servers proxy (see Live traffic).
 
+## Desktop app (Electron)
+
+```sh
+npm run electron:dev   # Vite + an Electron window, with hot reload
+npm run electron       # build, then run the built app in Electron
+npm run dist           # installer for this OS in release/ (dist:mac → .dmg, dist:win → NSIS .exe)
+```
+
+Build each installer on its own OS. Run `npm run dist:win` on the Windows PC. The builds are unsigned, so macOS Gatekeeper and Windows SmartScreen warn on first launch.
+
+- **Window:** frameless, with the app's own glass title bar (`src/desktop.ts`, styles at the end of `src/style.css`).
+  - The map runs on underneath the bar, frosted like the islands.
+  - The bar shows the title and a UTC clock, and it is the window's drag handle.
+  - On macOS the traffic lights sit inset in it. On Windows and Linux it has its own minimise, maximise and close buttons.
+  - It hides in full screen (F11, or ⌃⌘F on macOS), and the islands move up into its place.
+  - In a browser none of this exists, and the layout is unchanged.
+- **Serving:** `electron/main.js` loads `dist/` over a private `app://` scheme rather than `file://`, so absolute paths resolve and settings persist. The scheme also forwards `/adsb/*` to adsb.fi, standing in for the Vite proxy.
+- **Window state:** window size, position and maximised state are remembered.
+- **Links:** external links open in the system browser.
+- **Bundling:** every library is bundled by Vite, so all packages are dev dependencies and the packaged app holds only `dist/` and `electron/`.
+
 ## What it shows
 
 | Mode | Source | Products |
@@ -81,12 +102,43 @@ The basemap's water is drawn as an animated sea (`src/ocean/`). The **Ocean wave
 
 ## Graphics quality
 
-**Graphics** in the layers panel: Auto, High, Balanced or Low. A browser's user agent doesn't identify the GPU, so Auto asks WebGL instead: the `WEBGL_debug_renderer_info` extension reports names like "Apple M1". From the name, Auto picks a starting tier:
+**Graphics** in the layers panel: Auto, High, Balanced, Low or Ultra. A browser's user agent doesn't identify the GPU, so Auto asks WebGL instead: the `WEBGL_debug_renderer_info` extension reports names like "Apple M1". From the name, Auto picks a starting tier:
 - **High:** discrete GPUs, Apple M-series Pro/Max/Ultra, and M3 or later.
-- **Balanced:** base M1/M2 and unknown GPUs.
-- **Low:** older Intel integrated graphics, mobile GPUs and software rendering.
+- **Balanced:** unknown GPUs.
+- **Low:** base M1/M2, older Intel integrated graphics, mobile GPUs and software rendering.
 
 The heavy passes then adapt to measured frame times. Low also renders the whole map at 1.25× instead of the screen's 2× and lets the browser upscale, which cuts the pixel count by about 2.5×. The ocean only requests redraws while its motion is visible (zoomed in, or during lightning). Zoomed out, it costs nothing between other updates.
+
+**Ultra** (performance) keeps every feature and makes each as cheap as it can be. Auto never picks it.
+- **Resolution:** the map renders at 1×, a quarter of a retina screen's pixels.
+- **Clouds zoomed out:** a lit 2D sheet instead of a ray-march, built from the same GOES data and noise:
+  - It reads the cloud field once, at mid-cloud height.
+  - Relief comes from sampling it again a step toward the sun, so thicker cloud on the sun side shades this side.
+  - Low sun dims and reddens the deck, as the march's light path does.
+  - The ground is shadowed by the sheet, offset toward the sun.
+  - It costs a few texture reads per pixel instead of hundreds.
+- **Clouds zoomed in:** between zoom 5.5 and 6.5 the sheet cross-fades into a lighter volume: 20 steps, a 2-step light march and no detail noise. The march only ever covers the pixels on screen, so it is already culled to the view.
+- **Ocean and buildings:** both shade at lower resolution.
+- **Panels:** the frosted panels lose their live blur and become solid. The browser re-blurs the moving map behind every panel on every frame of a pan or zoom, at full screen resolution, and that competes with the map for the GPU.
+
+**Reuse across every tier.** The radar loop, lightning and traffic repaint the map many times a second while the camera is still. The expensive passes don't redo their work on those frames:
+- **Clouds:** the march only reruns when the view, sun, data or fade changes.
+- **Ocean:** zoomed out and still, the shading pass is reused until the view or sun changes or a map tile arrives.
+- **Radar volume:** the 3D volume already worked this way.
+- **Night lights:** the blur drops to one tap where it would be under a pixel wide.
+
+**Zooming, on every tier:**
+- **Radar loop:** while the camera moves, only the shown frame of the loop stays switched on. Hidden frames sit at zero opacity, but they still loaded and decoded tiles for every zoom level passed through, about 100 tiles per zoom-in, on the main thread. They load for the final view once the camera stops.
+- **Shader warm-up:** MapLibre compiles a layer's shaders the first time it draws them in a projection. Under the loading screen, the app draws one frame in the globe-to-flat morph and one on the tilted flat map, so the first zoom down from the globe no longer freezes for about 200 ms while a dozen programs compile.
+
+| Base M1 Air, 1440×900 window | Before | Balanced, still | Low, still / moving | Ultra, still / moving |
+|---|---|---|---|---|
+| Globe, clouds on | 60 ms | 21 ms | 12 / 21 ms | 10 / 16 ms |
+| Zoom 6, tilted | 87 ms | 33 ms | 16 / 29 ms | 13 / 22 ms |
+| Zoom 9, tilted | 69 ms | 20 ms | 11 / 21 ms | 8.5 / 15 ms |
+| Zoom 15, buildings | – | 31 ms | 15 / 22 ms | 12 / 18 ms |
+
+The atmosphere around the globe is MapLibre's analytic glow and the sky is a closed-form gradient (`GLSL_SKY`). Neither is a volume, and both cost almost nothing.
 
 ## Globe
 
@@ -105,7 +157,9 @@ The atmosphere is lit by the real sun through the style's light (`updateAtmosphe
 
 Copy `.env.example` to `.env.local` (git-ignored), set `VITE_MAPTILER_KEY` to a key from [MapTiler Cloud](https://cloud.maptiler.com/account/keys/) and restart `npm run dev`. The satellite basemap then uses MapTiler Satellite at every zoom, and the max zoom goes from 15 to 18. The key is checked once at startup. If it's missing or rejected, the map falls back to Sentinel-2 cloudless and logs a warning.
 
-The key ends up in the client bundle, as every browser map key does. In MapTiler Cloud, restrict it to your site's origins. Each 512 px tile counts against the plan's request quota, and tilted 3D views load many tiles.
+`.env.local` is deliberately kept out of git, so cloning or pulling onto another machine brings no key. The app then quietly falls back to Sentinel-2, which stops at zoom 15. Recreate the file on each machine. The desktop app bakes the key in at build time, so rebuild it afterwards.
+
+The key ends up in the client bundle, as every browser map key does. In MapTiler Cloud, restrict it to your site's origins. A key restricted to `http://localhost:*` is refused inside the desktop app, whose pages come from `app://wxer`. Leave that key unrestricted or allow that origin too. Each 512 px tile counts against the plan's request quota, and tilted 3D views load many tiles.
 
 ## Day & night
 

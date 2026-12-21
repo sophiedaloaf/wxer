@@ -5,3 +5,6 @@ dist
 # local secrets (MapTiler key etc.)
 .env.local
 .env.*.local
+
+# packaged desktop builds
+release

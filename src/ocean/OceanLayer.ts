@@ -679,6 +679,19 @@ export class OceanLayer implements CustomLayerInterface {
   private shadeSize = [0, 0];
   private baseOk = false;
   private origin = { x: 0, y: 0, k: 1, set: false };
+  /**
+   * What the shading texture holds, when it was drawn still and zoomed out (no visible
+   * motion): while that holds, the shading pass is skipped and only the composite runs.
+   * Any tile arriving (imagery, night lights, the water's vector tiles: what the shading
+   * reads through the captures) clears it.
+   */
+  private shadeKey = '';
+  private onTile = (e: { tile?: unknown }) => {
+    if (e.tile) this.shadeKey = '';
+  };
+  /** frames that shaded / reused the shading (diagnostics) */
+  shades = 0;
+  shadeReuses = 0;
   private waveGeo: WaveGeo | null = null;
   private waveGeoGrid: SeaGrid | null = null;
   private texA?: WebGLTexture;
@@ -751,6 +764,8 @@ export class OceanLayer implements CustomLayerInterface {
     map.on('moveend', this.scheduleBlocks);
     map.on('moveend', this.settle);
     map.on('idle', this.scheduleBlocks);
+    map.on('sourcedata', this.onTile);
+    this.shadeKey = '';
     this.marine.onData = () => {
       this.gridKey = '';
       this.map?.triggerRepaint();
@@ -765,6 +780,7 @@ export class OceanLayer implements CustomLayerInterface {
     this.map?.off('moveend', this.scheduleBlocks);
     this.map?.off('moveend', this.settle);
     this.map?.off('idle', this.scheduleBlocks);
+    this.map?.off('sourcedata', this.onTile);
     clearTimeout(this.tick);
     clearTimeout(this.blocksTimer);
     for (const p of [this.shadeProg, this.compProg]) if (p) g.deleteProgram(p);
@@ -968,7 +984,31 @@ export class OceanLayer implements CustomLayerInterface {
       setMorph(g, U, gv, !gmode);
     };
 
-    // 1. shading at reduced resolution
+    const [az, el] = sunPosition(this.time, c.lat, c.lng);
+    const D = Math.PI / 180;
+    const sun = [Math.sin(az * D) * Math.cos(el * D), Math.cos(az * D) * Math.cos(el * D), Math.sin(el * D)];
+    const se = sunEcef(this.time);
+    const time = (performance.now() / 1000) % 20000;
+    // flashes not refreshed lately (lightning turned off, paused) are over
+    if (performance.now() - this.flashAt > 250) this.flashes = [];
+
+    // 1. shading at reduced resolution. Still and zoomed out (no visible motion: the map
+    // isn't repainting for the sea, but the radar loop, lightning or traffic may be
+    // repainting many times a second) the last shading is reused while it still holds.
+    const still = !map.isMoving() && this.viewZoom() < STILL_ZOOM && this.flashes.length === 0;
+    const r3 = (v: number) => (Math.round(v * 1e3) / 1e3).toString();
+    const key = still
+      ? [
+          this.shadeSize.join('x'), gmode, this.basemap, this.realSun ? 1 : 0, this.detail,
+          se.map(r3).join(','), sun.map(r3).join(','), O.x, O.y, O.k, this.gridKey, this.grid ? 1 : 0,
+          Array.from(inv, (v) => v.toPrecision(7)).join(','), Array.from(invS, (v) => v.toPrecision(7)).join(','), gv.t.toFixed(4),
+        ].join('|')
+      : '';
+    if (key && key === this.shadeKey) {
+      this.shadeReuses++;
+    } else {
+    this.shadeKey = key;
+    this.shades++;
     g.bindFramebuffer(g.FRAMEBUFFER, this.fbo!);
     g.viewport(0, 0, this.shadeSize[0], this.shadeSize[1]);
     g.disable(g.BLEND);
@@ -982,14 +1022,9 @@ export class OceanLayer implements CustomLayerInterface {
     const L = this.uniforms(g, sp);
     g.useProgram(sp);
     setView(L);
-    const time = (performance.now() / 1000) % 20000;
     g.uniform1f(L('u_time'), time);
-    const [az, el] = sunPosition(this.time, c.lat, c.lng);
-    const D = Math.PI / 180;
-    const sun = [Math.sin(az * D) * Math.cos(el * D), Math.cos(az * D) * Math.cos(el * D), Math.sin(el * D)];
     g.uniform3f(L('u_sunC'), sun[0], sun[1], sun[2]);
     g.uniform1f(L('u_dayC'), Math.max(0, Math.min(1, (el + 4) / 10)));
-    const se = sunEcef(this.time);
     g.uniform3f(L('u_sunE'), se[0], se[1], se[2]);
     g.uniform1i(L('u_realSun'), this.realSun ? 1 : 0);
     const pal = PALETTES[this.basemap];
@@ -1016,8 +1051,6 @@ export class OceanLayer implements CustomLayerInterface {
     this.bindTex(g, 1, this.texB!, L('u_wB'));
     this.bindTex(g, 2, this.texBase!, L('u_base'));
     this.bindTex(g, 3, this.texScreen!, L('u_screen'));
-    // flashes not refreshed lately (lightning turned off, paused) are over
-    if (performance.now() - this.flashAt > 250) this.flashes = [];
     const fl = new Float32Array(32);
     let n = 0;
     for (const f of this.flashes) {
@@ -1030,6 +1063,7 @@ export class OceanLayer implements CustomLayerInterface {
     if (n) g.uniform4fv(L('u_flash'), fl);
     g.bindVertexArray(this.vao!);
     g.drawArrays(g.TRIANGLE_STRIP, 0, 4);
+    }
 
     // 2. full-resolution composite over the key colour
     g.bindFramebuffer(g.FRAMEBUFFER, prevFb);
@@ -1043,6 +1077,7 @@ export class OceanLayer implements CustomLayerInterface {
     g.uniform2f(C('u_wind'), this.wind[0], this.wind[1]);
     g.uniform1f(C('u_scale'), this.shadeSize[0] / Math.max(1, vp[2]));
     g.uniform1f(C('u_detail'), this.detail);
+    g.bindVertexArray(this.vao!);
     this.bindTex(g, 0, this.texShade!, C('u_shade'));
     this.bindTex(g, 1, this.texBase!, C('u_base'));
     this.bindTex(g, 2, this.texScreen!, C('u_screen'));

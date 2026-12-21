@@ -80,7 +80,10 @@ void main() {
   vec3 lights = vec3(0.0);
   float wsum = 0.0;
   float r = clamp(0.6 * u_stretch, 0.0, 48.0);
+  // (zoomed out the blur is under a pixel wide: the centre tap alone is the same picture)
+  int taps = r < 0.75 ? 1 : 13;
   for (int i = 0; i < 13; i++) {
+    if (i >= taps) break;
     // a centre tap and two rings of six (golden-angle offsets, so no visible pattern)
     float fi = float(i);
     float rr = i == 0 ? 0.0 : (i < 7 ? 0.5 : 1.0) * r;

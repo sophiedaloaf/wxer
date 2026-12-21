@@ -6,6 +6,12 @@
 // HTTP/1.1, so the browser fetches only ~6 at a time. Queuing a whole 40-frame loop
 // at once put the frame on screen behind hundreds of other tiles. The shown frame
 // loads first; the rest follow a couple of frames at a time.
+//
+// While the camera moves only the shown frame stays switched on. A layer at zero
+// opacity still keeps its source loading tiles, so a zoom through the loop requested
+// and decoded every frame's tiles at every zoom it passed (~100 per zoom-in, decoded on
+// the main thread mid-animation). The hidden frames switch off for the move and load
+// for the view where it stops.
 
 import type { Map as MlMap } from 'maplibre-gl';
 
@@ -31,6 +37,8 @@ export class RasterFrames {
   /** preloadAll() is filling in the rest of the loop */
   private preloading = false;
   private pumpTimer = 0;
+  /** the camera is moving: only the shown frame is switched on */
+  private moving = false;
 
   constructor(map: MlMap, prefix: string, beforeId: () => string | undefined, opts: { window?: number; tileSize?: number; maxzoom?: number; resampling?: 'nearest' | 'linear' } = {}) {
     this.map = map;
@@ -40,6 +48,25 @@ export class RasterFrames {
     this.tileSize = opts.tileSize ?? 256;
     this.maxzoom = opts.maxzoom ?? 12;
     this.resampling = opts.resampling ?? 'nearest';
+    map.on('movestart', () => {
+      this.moving = true;
+      this.applyVisibility();
+    });
+    map.on('moveend', () => {
+      this.moving = false;
+      this.applyVisibility();
+    });
+  }
+
+  /** the shown frame always on; the rest off while the camera moves */
+  private applyVisibility() {
+    const cur = this.frames[this.current]?.key;
+    for (const k of this.live) {
+      const id = this.id(k);
+      if (!this.map.getLayer(id)) continue;
+      const v = !this.moving || k === cur ? 'visible' : 'none';
+      if (this.map.getLayoutProperty(id, 'visibility') !== v) this.map.setLayoutProperty(id, 'visibility', v);
+    }
   }
 
   setFrames(frames: RasterFrame[]): void {
@@ -69,6 +96,7 @@ export class RasterFrames {
         id,
         type: 'raster',
         source: id,
+        layout: { visibility: this.moving && this.frames[this.current]?.key !== f.key ? 'none' : 'visible' },
         paint: { 'raster-opacity': 0, 'raster-opacity-transition': { duration: 0 }, 'raster-fade-duration': 0, 'raster-resampling': this.resampling },
       },
       this.beforeId(),
@@ -104,6 +132,7 @@ export class RasterFrames {
     }
     const cur = this.frames[index].key;
     for (const k of this.live) this.map.setPaintProperty(this.id(k), 'raster-opacity', k === cur ? this.opacity : 0);
+    if (this.moving) this.applyVisibility();
   }
 
   private loaded(f: RasterFrame): boolean {

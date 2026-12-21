@@ -1,3 +1,4 @@
+import './desktop.ts';
 import { Lightning } from './lightning/engine.ts';
 import { OceanLayer } from './ocean/OceanLayer.ts';
 import { CloudLayer, skyColors } from './render/CloudLayer.ts';
@@ -673,9 +674,29 @@ function currentFrameLoaded(): boolean {
     readyPolls = ready ? readyPolls + 1 : 0;
     if (readyPolls >= 2 || timedOut) {
       clearInterval(iv);
+      warmShaders();
       splashDone();
     }
   }, 120);
+}
+
+// MapLibre compiles a layer's shaders the first time it draws it in a projection: the
+// first zoom from the globe down to the flat map compiled a dozen programs in one frame
+// (a ~200 ms freeze, mid-zoom). Under the loading screen, draw one frame in the morph
+// and one on the tilted flat map (from the tiles already loaded, overzoomed), then put
+// the camera back: those programs are ready before anyone zooms.
+function warmShaders() {
+  try {
+    const cam = { center: map.getCenter(), zoom: map.getZoom(), pitch: map.getPitch(), bearing: map.getBearing() };
+    for (const v of [{ zoom: 5.75, pitch: 20 }, { zoom: 7.5, pitch: 50 }]) {
+      map.jumpTo({ center: cam.center, ...v });
+      map.redraw();
+    }
+    map.jumpTo(cam);
+    map.redraw();
+  } catch (e) {
+    console.warn('shader warm-up skipped', e);
+  }
 }
 
 map.on('click', 'sites-dot', (e) => {
@@ -1029,14 +1050,19 @@ function applyGfx() {
   ocean.maxScale = p.ocean.max;
   ocean.fps = p.ocean.fps;
   ocean.stillScale = p.ocean.still;
-  clouds.scale = tier === 'high' ? 0.6 : tier === 'balanced' ? 0.5 : 0.35;
-  clouds.steps = tier === 'high' ? 56 : tier === 'balanced' ? 40 : 28;
+  const by = <T,>(high: T, balanced: T, low: T, ultra: T) => ({ high, balanced, low, ultra })[tier];
+  // (ultra: the march runs at 0.5 of a 1× canvas, the same pixels as Low's 0.35 of 1.25×
+  // would be ~0.44; with the 2D sheet zoomed out it only marches close in)
+  clouds.scale = by(0.6, 0.5, 0.35, 0.5);
+  clouds.steps = by(56, 40, 28, 20);
+  clouds.lite = tier === 'ultra';
   // buildings: the upscaler's range (it adapts within it to frame times), the tile budget
   // and the shadow map
-  buildings.maxScale = tier === 'high' ? 1 : tier === 'balanced' ? 0.85 : 0.6;
-  buildings.minScale = tier === 'high' ? 0.6 : tier === 'balanced' ? 0.5 : 0.4;
-  buildings.maxTiles = tier === 'high' ? 64 : tier === 'balanced' ? 44 : 28;
-  buildings.shadowSize = tier === 'high' ? 2048 : tier === 'balanced' ? 2048 : 1024;
+  buildings.maxScale = by(1, 0.85, 0.6, 0.75);
+  buildings.minScale = by(0.6, 0.5, 0.4, 0.4);
+  buildings.maxTiles = by(64, 44, 28, 24);
+  buildings.shadowSize = by(2048, 2048, 1024, 1024);
+  document.documentElement.classList.toggle('gfx-ultra', tier === 'ultra');
   for (const x of $('gfx-seg').querySelectorAll('button')) x.classList.toggle('active', (x as HTMLElement).dataset.v === gfxSetting);
   $('gfx-label').title = `${gpu || 'GPU unknown'} → ${tier}`;
   map.triggerRepaint();
