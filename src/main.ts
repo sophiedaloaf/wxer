@@ -372,7 +372,12 @@ function attachOcean() {
     if (sl === 'water' && 'source' in l && typeof l.source === 'string') source ??= l.source;
     if ((l.type === 'fill' && sl === 'water') || l.id === 'imagery' || l.id === 'hillshade') at = i;
   }
-  const before = layers[Math.max(at, 0) + 1]?.id;
+  // straight after that layer in the full order: getStyle() leaves custom layers out, so
+  // its next layer could lie past the radar, and the night and the sea, put over the
+  // radar, shaded it as ground (turning 3D on, which adds the hillshade, did exactly that)
+  const order = map.getLayersOrder();
+  const atId = layers[Math.max(at, 0)]?.id;
+  const before = atId ? order[order.indexOf(atId) + 1] : order[0];
   // day and night (satellite only: the light map is a plain cartographic one), under
   // the sea so the ocean shades over the night-lit imagery
   if (state.basemap === 'satellite') {
@@ -2680,6 +2685,7 @@ function apply3D(animate: boolean) {
         firstLine,
       );
       attachOcean();
+      restackRadar();
     }
     map.setTerrain({ source: 'dem', exaggeration: state.exag });
     applySky();
@@ -2696,6 +2702,18 @@ function apply3D(animate: boolean) {
   $('tool-3d').classList.toggle('on', on);
   $<HTMLInputElement>('t3d').checked = on;
   for (const el of document.querySelectorAll('.t3d-only')) el.classList.toggle('hidden', !on);
+}
+
+/**
+ * The radar back over the ground layers (imagery, hillshade, night, sea) after they're
+ * re-attached: the loop's frames, then the scan, under the labels and buildings, as a
+ * style load places them.
+ */
+function restackRadar() {
+  const lb = labelBefore();
+  // (moved one by one before the same layer, the frames keep their order)
+  for (const id of map.getLayersOrder()) if (id.startsWith('mosaic-') || id.startsWith('hrrr-')) map.moveLayer(id, lb);
+  if (map.getLayer('radar')) map.moveLayer('radar', lb);
 }
 
 function set3D(on: boolean, animate = true) {

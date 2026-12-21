@@ -2515,10 +2515,10 @@ html.desktop.win-blur .tbar-ctl button:not(:hover) {
   padding: 0 7px;
 }
 
-/* Ultra performance: no live blur. A backdrop blur is redone by the browser's compositor
+/* Ultra performance: no live blur, and the UI fully opaque. A backdrop blur is redone by the browser's compositor
    for every frame the map moves under it, once per panel, at the screen's full
    resolution: on a base M1 that competed with the map for the GPU on every pan and
-   zoom. The panels keep their glass look as a deeper tint instead. */
+   zoom. The panels go solid in the same dark colours. */
 html.gfx-ultra {
   --glass-blur: none;
   /* (solid: without the blur, crisp map labels showed through any translucency) */
@@ -2526,7 +2526,10 @@ html.gfx-ultra {
   --glass-panel: rgb(24, 25, 29);
   --glass-hover: rgb(52, 54, 61);
   --glass-solid: rgb(26, 27, 31);
+  /* the panels' hairline edge too (12 % white over the panel colour, pre-mixed) */
+  --glass-edge: rgb(52, 53, 57);
 }
 html.gfx-ultra .titlebar {
-  background: linear-gradient(to bottom, rgba(18, 19, 22, 0.94), rgba(18, 19, 22, 0.88));
+  background: rgb(18, 19, 22);
+  box-shadow: inset 0 -1px 0 rgb(34, 35, 38), 0 6px 18px rgba(0, 0, 0, 0.18);
 }
