@@ -36,10 +36,16 @@ function hourPrefix(t: number) {
 }
 
 /** Start time from "..._s20241280230000_e..." (year, day of year, h m s, tenths). */
+// query() runs every animation frame over every cached file: parse each key once
+const starts = new Map<string, number>();
 function keyStart(key: string) {
+  let t = starts.get(key);
+  if (t !== undefined) return t;
   const m = /_s(\d{4})(\d{3})(\d{2})(\d{2})(\d{2})(\d)/.exec(key);
-  if (!m) return NaN;
-  return Date.UTC(+m[1], 0, 1) + (+m[2] - 1) * 86400000 + +m[3] * 3600000 + +m[4] * 60000 + +m[5] * 1000 + +m[6] * 100;
+  t = m ? Date.UTC(+m[1], 0, 1) + (+m[2] - 1) * 86400000 + +m[3] * 3600000 + +m[4] * 60000 + +m[5] * 1000 + +m[6] * 100 : NaN;
+  if (starts.size > 8000) starts.clear();
+  starts.set(key, t);
+  return t;
 }
 
 function hash(s: string) {

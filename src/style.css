@@ -26,7 +26,8 @@
   --glass: rgba(26, 27, 31, 0.5);
   --glass-panel: rgba(26, 27, 31, 0.6);
   --glass-hover: rgba(60, 62, 70, 0.55);
-  --glass-blur: blur(26px) saturate(1.7) brightness(0.92);
+  /* (dimmed: bright clouds and radar behind a panel must not wash its text out) */
+  --glass-blur: blur(26px) saturate(1.5) brightness(0.68);
   /* controls inside the glass: tinted, not opaque, so the frost shows through */
   --glass-well: rgba(0, 0, 0, 0.22);
   --glass-lift: rgba(255, 255, 255, 0.11);
@@ -295,7 +296,8 @@ svg .fill {
   font-size: 11.5px;
   color: var(--text-2);
   white-space: nowrap;
-  text-shadow: 0 1px 8px rgba(0, 0, 0, 0.9);
+  /* a tight dark edge plus a soft halo: legible over white clouds as over the night map */
+  text-shadow: 0 0 2px rgba(0, 0, 0, 0.95), 0 1px 3px rgba(0, 0, 0, 0.9), 0 0 12px rgba(0, 0, 0, 0.8);
 }
 .search {
   position: relative;
@@ -781,7 +783,7 @@ svg .fill {
 .progress div {
   height: 100%;
   width: 0;
-  background: linear-gradient(90deg, var(--blue), var(--pink));
+  background: var(--white);
   transition: width 0.2s;
 }
 .fc-summary {
@@ -874,13 +876,23 @@ button.link:hover {
 }
 
 /* ---------- legend, inspector, stats ---------- */
-.legend {
+/* the legend and the outlook card, stacked down the right under the top bar */
+.right-stack {
   position: absolute;
   right: 20px;
   top: 76px;
   width: 268px;
-  padding: 10px 14px 6px;
   z-index: 7;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  pointer-events: none;
+}
+.right-stack > * {
+  pointer-events: auto;
+}
+.legend {
+  padding: 10px 14px 6px;
   border-radius: 14px;
   transition: opacity 0.25s;
 }
@@ -1626,16 +1638,22 @@ body.clean #btn-help {
   position: absolute;
   top: -5px;
   right: -7px;
-  min-width: 17px;
-  height: 17px;
+  box-sizing: border-box;
+  /* the number centred in the box (a line-height the box's border left no room for
+     sat it low) */
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 19px;
+  height: 19px;
   padding: 0 4px;
-  border-radius: 9px;
+  border-radius: 10px;
   background: #3a3a3d;
   color: #fff;
   font-size: 10px;
-  font-weight: 500;
-  line-height: 17px;
-  text-align: center;
+  font-weight: 600;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
   border: 2px solid #232326;
 }
 .rail .count.severe {
@@ -1648,6 +1666,7 @@ body.clean #btn-help {
   width: 11px;
   height: 11px;
   padding: 0;
+  box-sizing: content-box;
   top: -2px;
   right: -2px;
   background: var(--pink);
@@ -1808,4 +1827,554 @@ body.clean .xsec {
     width: calc(100% - 140px);
     min-width: 0;
   }
+}
+
+/* live traffic popup: follow the aircraft / train with the camera */
+.traffic-follow {
+  margin-top: 10px;
+  padding: 6px 12px;
+  border: 1px solid var(--line-2);
+  border-radius: 999px;
+  background: var(--card-3);
+  color: var(--white);
+  font: 400 12px var(--font);
+  cursor: pointer;
+}
+.traffic-follow:hover {
+  background: var(--white);
+  color: #121212;
+}
+
+/* ---------- motion ----------
+   Containers move by the `translate` property only, never opacity: an opacity on a
+   parent makes it a backdrop root, and the frosted panels inside would blur nothing
+   behind them while it runs. Opacity goes on the frosted elements themselves. (`translate`
+   also composes with the `transform` that centres .tools, .player-zone and .xsec.) */
+:root {
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+/* the chrome arrives as the loading screen fades */
+body.ui-enter .topbar {
+  animation: from-top 0.8s 0.05s var(--ease-out) both;
+}
+body.ui-enter .rail {
+  animation: from-left 0.8s 0.12s var(--ease-out) both;
+}
+body.ui-enter .tools {
+  animation: from-right 0.8s 0.18s var(--ease-out) both;
+}
+body.ui-enter .player-zone {
+  animation: from-bottom 0.85s 0.1s var(--ease-out) both;
+}
+body.ui-enter .legend {
+  animation: fade-rise 0.7s 0.3s var(--ease-out) both;
+}
+@keyframes from-top {
+  from { translate: 0 -90px; }
+}
+@keyframes from-left {
+  from { translate: -110px 0; }
+}
+@keyframes from-right {
+  from { translate: 110px 0; }
+}
+@keyframes from-bottom {
+  from { translate: 0 160px; }
+}
+@keyframes fade-rise {
+  from { opacity: 0; translate: 0 10px; }
+}
+
+/* flyout: panels slide out of the rail one after another */
+.flyout > .pane > * {
+  transition: opacity 0.24s var(--ease-out), transform 0.3s var(--ease-out);
+}
+.flyout > .pane > *:nth-child(2) { transition-delay: 0.03s; }
+.flyout > .pane > *:nth-child(3) { transition-delay: 0.06s; }
+.flyout.closed > .pane > * {
+  transform: translateX(-16px) scale(0.985);
+  transition-delay: 0s;
+}
+.pane.enter > * {
+  animation: panel-in 0.42s var(--ease-out) both;
+}
+.pane.enter > *:nth-child(2) { animation-delay: 0.05s; }
+.pane.enter > *:nth-child(3) { animation-delay: 0.1s; }
+.pane.enter > *:nth-child(4) { animation-delay: 0.15s; }
+@keyframes panel-in {
+  from { opacity: 0; transform: translateX(-14px) scale(0.985); }
+}
+/* and the rows inside them follow */
+.pane.enter .prod,
+.pane.enter .toggle {
+  animation: item-in 0.38s var(--ease-out) both;
+  animation-delay: calc(0.08s + min(var(--i, 0), 18) * 0.018s);
+}
+@keyframes item-in {
+  from { opacity: 0; transform: translateX(-8px); }
+}
+
+/* rail and tool buttons */
+.rail button {
+  transition: background 0.2s, color 0.2s, transform 0.18s var(--ease-spring);
+}
+.rail button:hover {
+  transform: translateY(-1px);
+}
+.rail button:active,
+.tool-group .btn.sq:active,
+.chip-row .btn.sq:active {
+  transform: scale(0.9);
+  transition-duration: 0.06s;
+}
+.tool-group .btn.sq {
+  transition: background 0.2s, color 0.2s, transform 0.2s var(--ease-spring);
+}
+.rail .count:not(.hidden) {
+  animation: badge-pop 0.45s var(--ease-spring);
+}
+@keyframes badge-pop {
+  from { transform: scale(0.2); opacity: 0; }
+}
+
+/* switches flick over with a little overshoot */
+.switch,
+.sw {
+  transition: background 0.25s var(--ease-out);
+}
+.switch::after,
+.sw::after {
+  transition: transform 0.34s var(--ease-spring), background 0.2s !important;
+}
+.toggle {
+  transition: background 0.18s;
+}
+
+/* products and tilts */
+.prod {
+  transition: background 0.2s, color 0.2s, border-color 0.2s, box-shadow 0.25s;
+}
+.prod:active {
+  transform: scale(0.985);
+}
+.tilt {
+  transition: background 0.18s, color 0.18s, transform 0.18s var(--ease-spring);
+}
+.tilt:active {
+  transform: scale(0.9);
+}
+.tabs button,
+.mini-seg button,
+.ports button {
+  transition: background 0.22s var(--ease-out), color 0.22s, box-shadow 0.22s;
+}
+.prod-res kbd {
+  display: inline-block;
+  margin-right: 6px;
+  padding: 0 5px;
+  border: 1px solid var(--line-2);
+  border-radius: 5px;
+  font: 500 10px/15px var(--font);
+  color: var(--text-2);
+  background: var(--glass-well);
+  opacity: 0.75;
+}
+.prod:hover .prod-res kbd,
+.prod.active .prod-res kbd {
+  opacity: 1;
+}
+.help .node-head.sub {
+  padding-top: 4px;
+}
+
+/* the title chip and the legend when what they show changes */
+#chip.swap #title-main,
+.subtitle.swap {
+  animation: text-swap 0.42s var(--ease-out);
+}
+@keyframes text-swap {
+  from { opacity: 0; transform: translateY(6px); filter: blur(3px); }
+}
+.legend.swap {
+  animation: legend-swap 0.45s var(--ease-out);
+}
+@keyframes legend-swap {
+  from { opacity: 0.2; transform: translateY(-6px) scale(0.98); }
+}
+
+/* toasts drop in and fade out */
+.toast.pop {
+  animation: toast-in 0.38s var(--ease-spring);
+}
+.toast.leaving {
+  opacity: 0;
+  translate: 0 -8px;
+  transition: opacity 0.2s, translate 0.2s;
+}
+@keyframes toast-in {
+  from { opacity: 0; translate: 0 -14px; scale: 0.94; }
+}
+
+/* dropdowns, popups, readouts */
+.search-results.open {
+  animation: drop-in 0.24s var(--ease-out);
+  transform-origin: top right;
+}
+@keyframes drop-in {
+  from { opacity: 0; transform: translateY(-6px) scale(0.98); }
+}
+.wx-popup .maplibregl-popup-content {
+  animation: popup-in 0.32s var(--ease-spring);
+  transform-origin: 50% 100%;
+}
+@keyframes popup-in {
+  from { opacity: 0; transform: translateY(6px) scale(0.92); }
+}
+.inspector:not(.hidden) {
+  animation: fade-in 0.16s ease-out;
+}
+@keyframes fade-in {
+  from { opacity: 0; }
+}
+.xsec:not(.hidden) {
+  animation: from-bottom-panel 0.45s var(--ease-out);
+}
+@keyframes from-bottom-panel {
+  from { opacity: 0; translate: 0 24px; }
+}
+.progress div {
+  transition: width 0.35s var(--ease-out);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-delay: 0s !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    transition-delay: 0s !important;
+  }
+}
+.flyout.closed {
+  transition: visibility 0s 0.32s;
+}
+
+/* the map fills the window: its keyboard focus ring would outline the whole app */
+.maplibregl-canvas:focus,
+.maplibregl-canvas:focus-visible,
+.maplibregl-map:focus,
+.maplibregl-map:focus-visible,
+#map:focus-visible {
+  outline: none;
+}
+
+/* the chip's arrows with no product to step */
+.chip-row .btn.sq:disabled {
+  opacity: 0.35;
+  cursor: default;
+  pointer-events: none;
+}
+
+
+/* no product: no player (it fades down out of the way) */
+.player-zone {
+  transition: opacity 0.25s, transform 0.3s var(--ease-spring, ease), visibility 0s;
+}
+body.no-product .player-zone {
+  opacity: 0;
+  visibility: hidden;
+  transform: translate(-50%, 16px);
+  transition: opacity 0.2s, transform 0.25s, visibility 0s 0.25s;
+}
+body.no-product .player-zone > *,
+body.no-product .stats {
+  pointer-events: none;
+}
+body.no-product .stats {
+  opacity: 0;
+}
+
+/* ---------- SPC outlooks ---------- */
+.pane > .node + .node {
+  margin-top: 12px;
+}
+.outlooks .ol-series {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  margin: 0 2px 10px;
+}
+.outlooks .ol-series button {
+  width: 100%;
+}
+/* day buttons: the day and its date, four to a row */
+.ol-days {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 6px;
+  margin: 0 2px 6px;
+}
+.ol-days button {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1px;
+  padding: 7px 0 6px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--glass-well);
+  color: var(--text-2);
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s, border-color 0.15s;
+}
+.ol-days button b {
+  font-weight: 500;
+  font-size: 12px;
+}
+.ol-days button span {
+  font-size: 10px;
+  color: var(--muted);
+}
+.ol-days button:hover {
+  background: var(--glass-hover);
+  color: var(--text);
+}
+.ol-days button.active {
+  background: var(--glass-lift);
+  border-color: var(--line-2);
+  color: var(--white);
+}
+.ol-days button.active span {
+  color: var(--text-2);
+}
+.ol-kind-row .mini-seg button {
+  padding: 0 8px;
+}
+.ol-off {
+  display: block;
+  width: calc(100% - 4px);
+  margin: 6px 2px 2px;
+  height: 32px;
+  border-radius: 10px;
+  border: 1px solid var(--line-2);
+  background: var(--glass-lift);
+  color: var(--white);
+  cursor: pointer;
+}
+.ol-off.on {
+  background: var(--glass-well);
+  color: var(--text-2);
+  border-color: var(--line);
+}
+.ol-off:hover {
+  background: var(--glass-hover);
+}
+
+/* the card on the map */
+.outlook-card {
+  border-radius: 14px;
+  padding: 8px 10px 9px;
+}
+.olc-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.olc-titles {
+  flex: 1;
+  min-width: 0;
+  text-align: center;
+}
+.olc-title {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text);
+}
+.olc-sub {
+  font-size: 10.5px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.olc-arrow {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 8px;
+  border: 0;
+  background: var(--glass-well);
+  color: var(--text-2);
+  cursor: pointer;
+}
+.olc-arrow svg {
+  width: 15px;
+  height: 15px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.olc-arrow:hover {
+  background: var(--glass-hover);
+  color: var(--white);
+}
+.olc-arrow:disabled {
+  opacity: 0.3;
+  pointer-events: none;
+}
+.olc-x {
+  background: none;
+  margin-left: 2px;
+}
+.olc-key {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px 10px;
+  margin-top: 8px;
+  font-size: 11px;
+  color: var(--text-2);
+}
+.olc-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.olc-chip i {
+  width: 12px;
+  height: 10px;
+  border-radius: 3px;
+  background: var(--f);
+  border: 1.5px solid var(--s);
+}
+.olc-chip.hatch i {
+  background: repeating-linear-gradient(-45deg, rgba(240, 240, 240, 0.8) 0 1.5px, transparent 1.5px 4px);
+  border-style: dashed;
+  border-color: #ddd;
+}
+.olc-note {
+  color: var(--muted);
+}
+.olc-valid {
+  margin-top: 6px;
+  font-size: 10px;
+  color: var(--muted);
+}
+.olc-valid:empty {
+  display: none;
+}
+body.clean .outlook-card {
+  opacity: 0;
+  pointer-events: none;
+}
+
+/* ---------- right-click menu ---------- */
+/* one line per item, the distance a short hint at the right; roomy rows */
+.ctx-menu {
+  position: fixed;
+  z-index: 50;
+  min-width: 214px;
+  max-width: 264px;
+  padding: 6px;
+  border-radius: 13px;
+  background: var(--glass-solid);
+  font-size: 12.5px;
+  line-height: 1.3;
+  color: var(--text);
+  animation: ctx-in 0.12s var(--ease-out, ease-out);
+  transform-origin: top left;
+}
+.ctx-menu.leaving {
+  opacity: 0;
+  transition: opacity 0.1s;
+}
+@keyframes ctx-in {
+  from { opacity: 0; transform: scale(0.97) translateY(-2px); }
+}
+.ctx-header {
+  padding: 6px 10px 5px;
+}
+.ctx-head-title {
+  font-size: 11px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.ctx-head-line {
+  margin-top: 3px;
+  font-size: 11.5px;
+  color: var(--text-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ctx-sep {
+  height: 1px;
+  margin: 5px 8px;
+  background: var(--line-2);
+}
+.ctx-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  cursor: pointer;
+}
+.ctx-item:hover {
+  background: var(--glass-hover);
+}
+.ctx-item.disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+.ctx-item.disabled:hover {
+  background: none;
+}
+.ctx-icon {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  color: var(--text-2);
+}
+.ctx-icon svg {
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.ctx-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+}
+.ctx-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ctx-detail {
+  flex: none;
+  font-size: 11px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.ctx-ext {
+  color: var(--muted);
+  font-size: 10.5px;
 }

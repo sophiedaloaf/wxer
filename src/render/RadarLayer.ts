@@ -45,6 +45,8 @@ interface GLFrame {
   tex: WebGLTexture;
   lut: WebGLTexture;
   center: [number, number];
+  /** mercator units per meter at the radar */
+  zscale: number;
   mesh: Mesh;
 }
 
@@ -238,6 +240,11 @@ export class RadarLayer implements CustomLayerInterface {
   private terrainGen = 0;
   private groundTimer = 0;
   private loc: Record<string, WebGLUniformLocation | null> = {};
+  private aPos = -1;
+  private aGround = -1;
+  /** reused uniform upload buffers (render runs every frame while anything animates) */
+  private matFlat = new Float32Array(16);
+  private matSphere = new Float32Array(16);
   private current: string | null = null;
   opacity = 0.9;
   // Live sweep state
@@ -269,6 +276,8 @@ export class RadarLayer implements CustomLayerInterface {
     ]) {
       this.loc[u] = gl.getUniformLocation(prog, u);
     }
+    this.aPos = gl.getAttribLocation(prog, 'a_pos');
+    this.aGround = gl.getAttribLocation(prog, 'a_ground');
     const queued = [...this.pending];
     this.pending.clear();
     for (const [k, p] of queued) this.upload(k, p.frame, p.lut);
@@ -316,8 +325,12 @@ export class RadarLayer implements CustomLayerInterface {
         const b = a + 1;
         const d = a + n + 1;
         const e = d + 1;
-        idx.set([a, b, d, b, e, d], q);
-        q += 6;
+        idx[q++] = a;
+        idx[q++] = b;
+        idx[q++] = d;
+        idx[q++] = b;
+        idx[q++] = e;
+        idx[q++] = d;
       }
     const vbo = gl.createBuffer()!;
     gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
@@ -403,7 +416,7 @@ export class RadarLayer implements CustomLayerInterface {
 
     const c = maplibregl.MercatorCoordinate.fromLngLat([frame.lon, frame.lat]);
     const mesh = this.meshFor(gl, frame, c);
-    this.frames.set(key, { frame, tex, lut, center: [c.x, c.y], mesh });
+    this.frames.set(key, { frame, tex, lut, center: [c.x, c.y], zscale: c.meterInMercatorCoordinateUnits(), mesh });
     if (key === this.current) this.map?.triggerRepaint();
   }
 
@@ -487,8 +500,10 @@ export class RadarLayer implements CustomLayerInterface {
     const fr = f.frame;
     g.useProgram(this.program);
     const gv = globeView(args);
-    g.uniformMatrix4fv(this.loc.u_matrix, false, new Float32Array(gv.flat));
-    g.uniformMatrix4fv(this.loc.u_sphere, false, new Float32Array(gv.sphere));
+    this.matFlat.set(gv.flat);
+    this.matSphere.set(gv.sphere);
+    g.uniformMatrix4fv(this.loc.u_matrix, false, this.matFlat);
+    g.uniformMatrix4fv(this.loc.u_sphere, false, this.matSphere);
     g.uniform1f(this.loc.u_globe, gv.t);
     g.uniform3f(this.loc.u_eye, gv.eye[0], gv.eye[1], gv.eye[2]);
     g.uniform2f(this.loc.u_center, f.center[0], f.center[1]);
@@ -556,14 +571,13 @@ export class RadarLayer implements CustomLayerInterface {
         }, 120);
       }
     }
-    const mc = maplibregl.MercatorCoordinate.fromLngLat([fr.lon, fr.lat]);
     g.uniform1i(this.loc.u_zmode, zmode);
-    g.uniform1f(this.loc.u_zscale, mc.meterInMercatorCoordinateUnits());
+    g.uniform1f(this.loc.u_zscale, f.zscale);
     g.uniform1f(this.loc.u_exag, this.exaggeration);
     g.uniform1f(this.loc.u_siteAlt, (fr.heightFt ?? 0) * 0.3048 + 20);
 
-    const aPos = g.getAttribLocation(this.program, 'a_pos');
-    const aGround = g.getAttribLocation(this.program, 'a_ground');
+    const aPos = this.aPos;
+    const aGround = this.aGround;
     g.bindBuffer(g.ARRAY_BUFFER, f.mesh.vbo);
     g.enableVertexAttribArray(aPos);
     g.vertexAttribPointer(aPos, 2, g.FLOAT, false, 0, 0);

@@ -1,6 +1,11 @@
 // Animates a sequence of raster tile sets (one source/layer per frame).
 // Frames near the current one are preloaded at zero opacity so scrubbing
 // is instant; distant frames are removed to bound memory.
+//
+// Order matters: the NWS mosaic tiles are rendered on request (~0.5 s each) over
+// HTTP/1.1, so the browser fetches only ~6 at a time. Queuing a whole 40-frame loop
+// at once put the frame on screen behind hundreds of other tiles. The shown frame
+// loads first; the rest follow a couple of frames at a time.
 
 import type { Map as MlMap } from 'maplibre-gl';
 
@@ -23,6 +28,9 @@ export class RasterFrames {
   private resampling: 'nearest' | 'linear';
   maxzoom: number;
   visible = true;
+  /** preloadAll() is filling in the rest of the loop */
+  private preloading = false;
+  private pumpTimer = 0;
 
   constructor(map: MlMap, prefix: string, beforeId: () => string | undefined, opts: { window?: number; tileSize?: number; maxzoom?: number; resampling?: 'nearest' | 'linear' } = {}) {
     this.map = map;
@@ -35,6 +43,7 @@ export class RasterFrames {
   }
 
   setFrames(frames: RasterFrame[]): void {
+    this.stopPreload();
     const keep = new Set(frames.map((f) => f.key));
     for (const k of [...this.live]) if (!keep.has(k)) this.remove(k);
     this.frames = frames;
@@ -85,8 +94,11 @@ export class RasterFrames {
     const hi = Math.min(this.frames.length - 1, index + this.window);
     const want = new Set<string>();
     for (let i = lo; i <= hi; i++) want.add(this.frames[i].key);
-    // keep a few extra already-loaded frames to make looping smooth
-    for (const f of this.frames) if (want.has(f.key)) this.ensure(f);
+    // the shown frame first: its tiles go to the front of the request queue
+    this.ensure(this.frames[index]);
+    // neighbours for scrubbing; while preloading, the pump adds the rest in turn
+    if (!this.preloading || this.loaded(this.frames[index]))
+      for (const f of this.frames) if (want.has(f.key)) this.ensure(f);
     if (this.live.size > this.window * 4 + 8) {
       for (const k of [...this.live]) if (!want.has(k)) this.remove(k);
     }
@@ -94,11 +106,56 @@ export class RasterFrames {
     for (const k of this.live) this.map.setPaintProperty(this.id(k), 'raster-opacity', k === cur ? this.opacity : 0);
   }
 
-  /** Preload every frame (used for short sequences like the mosaic loop). */
-  preloadAll(): void {
-    for (const f of this.frames) this.ensure(f);
-    this.show(this.current);
+  private loaded(f: RasterFrame): boolean {
+    // (isSourceLoaded on a missing source fires a map 'error' event, logged to the
+    // console even when the throw is caught: ask whether it exists first)
+    const id = this.id(f.key);
+    return !!this.map.getSource(id) && this.map.isSourceLoaded(id);
   }
+
+  /**
+   * Preload every frame (used for short sequences like the mosaic loop): the shown
+   * frame first, then the others in playback order, a couple of frames at a time.
+   */
+  preloadAll(): void {
+    this.preloading = true;
+    this.pump();
+  }
+
+  private stopPreload() {
+    this.preloading = false;
+    clearTimeout(this.pumpTimer);
+  }
+
+  private pump = () => {
+    clearTimeout(this.pumpTimer);
+    if (!this.preloading || !this.frames.length) return;
+    // nothing chosen yet (the timeline sets the frame right after loading): the latest
+    const cur = this.current >= 0 && this.current < this.frames.length ? this.current : this.frames.length - 1;
+    const order = [cur, ...this.frames.keys()].filter((i, k) => k === 0 || i !== cur);
+    let busy = 0;
+    let done = true;
+    for (const i of order) {
+      const f = this.frames[i];
+      if (this.live.has(f.key)) {
+        if (!this.loaded(f)) {
+          busy++;
+          done = false;
+        }
+        continue;
+      }
+      done = false;
+      // nothing else until the shown frame is in; then two frames in flight
+      if (busy >= (this.loaded(this.frames[cur]) ? 2 : 1)) break;
+      this.ensure(f);
+      busy++;
+    }
+    if (done) {
+      this.preloading = false;
+      return;
+    }
+    this.pumpTimer = window.setTimeout(this.pump, 200);
+  };
 
   setOpacity(o: number): void {
     this.opacity = o;
@@ -111,6 +168,7 @@ export class RasterFrames {
   }
 
   clear(): void {
+    this.stopPreload();
     for (const k of [...this.live]) this.remove(k);
     this.frames = [];
     this.current = -1;

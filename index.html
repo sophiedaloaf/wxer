@@ -5,12 +5,86 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="theme-color" content="#121212" />
     <title>WXER — NEXRAD Radar</title>
+    <!-- The map can't be created until this style arrives: fetch it while the app
+         bundle downloads instead of after it has run. -->
+    <link rel="preload" href="https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json" as="fetch" crossorigin="anonymous" />
+    <link rel="preconnect" href="https://tiles.basemaps.cartocdn.com" crossorigin />
+    <link rel="preconnect" href="https://tiles.maps.eox.at" crossorigin />
+    <link rel="preconnect" href="https://opengeo.ncep.noaa.gov" crossorigin />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600&display=swap" rel="stylesheet" />
     <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%23151515'/><ellipse cx='16' cy='16' rx='10' ry='6.5' transform='rotate(-30 16 16)' fill='none' stroke='white' stroke-width='3'/></svg>" />
+    <!-- Splash styles live inline: the screen must show before the app bundle (and
+         style.css, which it imports) has downloaded. Colours match style.css: --bg,
+         the .progress track and its white fill. -->
+    <style>
+      /* as style.css does once it loads; until then the unstyled UI would scroll */
+      html,
+      body {
+        margin: 0;
+        background: #121212;
+        overflow: hidden;
+      }
+      #splash {
+        position: fixed;
+        inset: 0;
+        z-index: 10000;
+        display: grid;
+        place-items: center;
+        background: #121212;
+        transition: opacity 0.5s ease, visibility 0s linear 0.5s;
+      }
+      #splash.done {
+        opacity: 0;
+        visibility: hidden;
+        pointer-events: none;
+      }
+      .sp-bar {
+        width: min(240px, 60vw);
+        height: 2px;
+        border-radius: 2px;
+        background: rgba(255, 255, 255, 0.08);
+        overflow: hidden;
+      }
+      .sp-fill {
+        height: 100%;
+        width: 4%;
+        background: #f6f6f6;
+        transition: width 0.4s ease;
+      }
+      .sp-skip {
+        position: absolute;
+        bottom: 32px;
+        left: 50%;
+        transform: translateX(-50%);
+        visibility: hidden;
+        font: 12px Inter, system-ui, -apple-system, 'Segoe UI', sans-serif;
+        color: #7d7d82;
+        background: none;
+        border: 0;
+        padding: 4px 8px;
+        cursor: pointer;
+      }
+      .sp-skip.show { visibility: visible; }
+      .sp-skip:hover { color: #ececec; }
+      @media (prefers-reduced-motion: reduce) {
+        .sp-fill, #splash { transition: none; }
+      }
+    </style>
   </head>
   <body>
+    <div id="splash" aria-busy="true">
+      <div class="sp-bar" role="progressbar" aria-label="Loading" aria-valuemin="0" aria-valuemax="100" id="splash-bar">
+        <div class="sp-fill" id="splash-fill"></div>
+      </div>
+      <button class="sp-skip" id="splash-skip" type="button">Continue without waiting</button>
+    </div>
+    <script>
+      // If the app is slow to come up (or never does), let people past the splash.
+      setTimeout(() => document.getElementById('splash-skip')?.classList.add('show'), 10000);
+      document.getElementById('splash-skip').addEventListener('click', () => document.getElementById('splash').classList.add('done'));
+    </script>
     <div id="map"></div>
     <div class="dots" aria-hidden="true"></div>
 
@@ -137,6 +211,18 @@
             </div>
           </div>
         </section>
+        <section class="node outlooks">
+          <div class="node-head"><span class="dot white"></span><span>SPC outlooks</span></div>
+          <div class="node-body">
+            <div class="mini-seg ol-series" id="ol-series"></div>
+            <div class="ol-days" id="ol-days"></div>
+            <div class="row ol-kind-row" id="ol-kind-row">
+              <span class="label">Show</span>
+              <div class="mini-seg" id="ol-kind"></div>
+            </div>
+            <button class="ol-off" id="ol-off">Show on map</button>
+          </div>
+        </section>
       </div>
       <div class="pane hidden" id="pane-forecast">
       <section class="node">
@@ -257,12 +343,30 @@
         <dt>← →</dt><dd>Step frames</dd>
         <dt>Home / End</dt><dd>First / latest</dd>
         <dt>[ ]</dt><dd>Previous / next tilt</dd>
+        <dt>⇧ 1–4</dt><dd>Tilt 1–4 of the current product</dd>
         <dt>/</dt><dd>Search radars</dd>
         <dt>H</dt><dd>Hide panels</dd>
         <dt>3</dt><dd>3D terrain (or right-drag / two-finger drag to tilt)</dd>
         <dt>V</dt><dd>3D volume</dd>
         <dt>X</dt><dd>Draw a cross-section</dd>
         <dt>I</dt><dd>Value readout under the cursor</dd>
+      </dl>
+      <div class="node-head sub"><span class="dot yellow"></span><span>Products</span></div>
+      <dl>
+        <dt>⇧ R</dt><dd>Reflectivity (national: base)</dd>
+        <dt>⇧ V</dt><dd>Velocity</dd>
+        <dt>⇧ S</dt><dd>Storm-relative velocity</dd>
+        <dt>⇧ Z</dt><dd>Differential reflectivity (ZDR)</dd>
+        <dt>⇧ C</dt><dd>Correlation coefficient (CC)</dd>
+        <dt>⇧ K</dt><dd>Specific differential phase (KDP)</dd>
+        <dt>⇧ H</dt><dd>Hydrometeor classification</dd>
+        <dt>⇧ M</dt><dd>Composite reflectivity</dd>
+        <dt>⇧ L</dt><dd>Long-range reflectivity</dd>
+        <dt>⇧ E</dt><dd>Echo tops</dd>
+        <dt>⇧ I</dt><dd>Vertically integrated liquid</dd>
+        <dt>⇧ P</dt><dd>Precip rate (national: precip type)</dd>
+        <dt>⇧ A</dt><dd>One-hour accumulation</dd>
+        <dt>⇧ T</dt><dd>Storm-total accumulation</dd>
       </dl>
       <p>Click any radar dot for its full Level III product suite at native resolution. While live, the sweep reveals each new scan as it arrives.</p>
             </section>
@@ -351,7 +455,19 @@
         </div>
       </div>
     </footer>
-    <div id="legend" class="legend glass"></div>
+    <div class="right-stack">
+      <div id="legend" class="legend glass"></div>
+      <div class="outlook-card glass hidden" id="outlook-card">
+        <div class="olc-head">
+          <button class="olc-arrow" id="olc-prev" title="Previous day"><svg viewBox="0 0 24 24"><path d="M14.5 6 8.5 12l6 6" /></svg></button>
+          <div class="olc-titles"><div class="olc-title" id="olc-title"></div><div class="olc-sub" id="olc-sub"></div></div>
+          <button class="olc-arrow" id="olc-next" title="Next day"><svg viewBox="0 0 24 24"><path d="m9.5 6 6 6-6 6" /></svg></button>
+          <button class="olc-arrow olc-x" id="olc-x" title="Hide outlooks"><svg viewBox="0 0 24 24"><path d="M7 7l10 10M17 7 7 17" /></svg></button>
+        </div>
+        <div class="olc-key" id="olc-key"></div>
+        <div class="olc-valid" id="olc-valid"></div>
+      </div>
+    </div>
 
     <script type="module" src="/src/main.ts"></script>
   </body>

@@ -13,8 +13,12 @@ export interface GfxProfile {
   tier: GfxTier;
   /** canvas pixels per CSS pixel (below the screen's own on Low: the cheapest big win) */
   pixelRatio: number;
-  /** ocean shading resolution: start, floor, ceiling (fractions of canvas pixels) */
-  ocean: { scale: number; min: number; max: number; fps: number };
+  /**
+   * ocean shading resolution: start, floor, ceiling (fractions of canvas pixels), and
+   * `still`: used zoomed out with the camera at rest, where no waves are drawn and the
+   * shading is cheap enough to run at (near) full resolution
+   */
+  ocean: { scale: number; min: number; max: number; fps: number; still: number };
 }
 
 /** The GPU's name, if the browser will tell (some hide it for privacy). */
@@ -46,13 +50,13 @@ export function profile(tier: GfxTier): GfxProfile {
   const dpr = window.devicePixelRatio || 1;
   switch (tier) {
     case 'high':
-      return { tier, pixelRatio: dpr, ocean: { scale: 0.75, min: 0.45, max: 1, fps: 60 } };
+      return { tier, pixelRatio: dpr, ocean: { scale: 0.75, min: 0.45, max: 1, fps: 60, still: 1 } };
     case 'balanced':
-      return { tier, pixelRatio: dpr, ocean: { scale: 0.5, min: 0.3, max: 0.75, fps: 30 } };
+      return { tier, pixelRatio: dpr, ocean: { scale: 0.5, min: 0.3, max: 0.75, fps: 30, still: 1 } };
     case 'low':
       // a retina canvas has 4× the pixels of a 1× one: draw the map at ~1.25× and let
       // the browser upscale; the ocean shades at a fraction of that and upsamples again
-      return { tier, pixelRatio: Math.min(dpr, 1.25), ocean: { scale: 0.4, min: 0.25, max: 0.5, fps: 24 } };
+      return { tier, pixelRatio: Math.min(dpr, 1.25), ocean: { scale: 0.4, min: 0.25, max: 0.5, fps: 24, still: 0.75 } };
   }
 }
 

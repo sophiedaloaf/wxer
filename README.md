@@ -8,7 +8,7 @@ npm run dev      # http://localhost:5173
 npm run build    # static site in dist/
 ```
 
-No API keys or backend. Every data source is public and allows cross-origin requests.
+No API keys or backend. Every data source is public, and all but one allow cross-origin requests. The exception is live flights (adsb.fi), which the dev and preview servers proxy (see Live traffic).
 
 ## What it shows
 
@@ -20,9 +20,16 @@ No API keys or backend. Every data source is public and allows cross-origin requ
 | Forecast | In-browser nowcast model | 0–120 min extrapolation |
 | Forecast | NOAA HRRR via IEM tiles | Simulated reflectivity, 15-min steps to 18 h |
 | Overlay | `api.weather.gov` | Active storm-based warnings (refreshes every 2 min) |
+| Overlay | SPC (`spc.noaa.gov` outlook GeoJSON) | Every SPC outlook with polygons: convective Days 1–8 (Days 1–2 categorical or tornado / wind / hail probability, Day 3 categorical or any severe, Days 4–8 any severe) and fire weather Days 1–2 (wind & RH, dry thunder); significant-severe areas hatched; expired files (SPC leaves the last one up) are reported as out of date rather than drawn; refreshes every 10 min |
 | Overlay | GOES-East/West GLM on AWS (`noaa-goes16/18/19`, no key) | Lightning flashes, last 5 min (see below) |
+| Overlay | GOES-East/West ABI L2 Cloud Cover Layers and Cloud Top Height on AWS (`noaa-goes18/19`, no key) | Real clouds in 3D, hourly (see Satellite clouds) |
+| Overlay | NOAA GFS 0.25° low/middle/high cloud cover on AWS (`noaa-gfs-bdp-pds`, no key) | Cloud fill outside GOES coverage |
+| Overlay | OpenStreetMap buildings (OpenMapTiles schema) from MapTiler (with the key) or OpenFreeMap (no key) | 3D buildings from zoom 14 (see 3D buildings) |
+| Texture | ambientCG Rocks006 (CC0) | The 3D track's ballast (`public/textures/ballast.jpg`, 512 px) |
 | Overlay | Open-Meteo marine + wind APIs (no key; free for non-commercial use) | Sea state for the animated ocean (see below) |
-| Basemap | EOX Sentinel-2 cloudless 2020 satellite (default; no key; CC BY-NC-SA 4.0, non-commercial), or the CARTO light map | Satellite keeps CARTO's vector labels, borders and roads on top |
+| Overlay | adsb.fi open data (community ADS-B receivers; no key; non-commercial use) | Live aircraft as 3D models (see Live traffic) |
+| Overlay | Amtraker v3 (open API over Amtrak's train map; no key) and NTAD Amtrak Routes (BTS / FRA, public domain) | Live Amtrak trains as 3D models, the Amtrak network, 3D track close in |
+| Basemap | Satellite: MapTiler Satellite if a key is set (sub-metre aerials over the US), otherwise EOX Sentinel-2 cloudless 2020 (10 m; no key; CC BY-NC-SA 4.0, non-commercial). Or the CARTO light map | Satellite keeps CARTO's vector labels, borders and roads on top |
 | Basemap | NASA GIBS VIIRS Black Marble (no key; public domain) | City lights on the night side (see Day & night) |
 
 Single-site products: super-res reflectivity and velocity (N0B/N0G…, 0.25 km × 0.5°), storm-relative velocity, ZDR, CC, KDP, hydrometeor classification (tilts 1–4 plus SAILS), digital hybrid scan reflectivity, composite reflectivity, enhanced echo tops, digital VIL, instantaneous precip rate (DPR), 1-hour / 3-hour / 24-hour / storm-total accumulations, the difference products, and the legacy 16-level products. The picker only lists products the site has issued in the last 3 hours.
@@ -40,7 +47,12 @@ Single-site products: super-res reflectivity and velocity (N0B/N0G…, 0.25 km �
 
 ## Controls
 
-`Space` play/pause · `←` `→` step · `Home`/`End` first/latest · `/` search radars. Drag the timeline or scroll on it to scrub. Pick a date and time to browse the archive, and use LIVE to return. URLs are shareable: `#/KTLX/N0G/2h` (add `/3d` for the 3D view). `[` `]` step tilt, `H` hides panels, `3` toggles 3D (tilting the map with right-drag, ctrl-drag or two fingers enters it too; laying it flat leaves it), `V` toggles the 3D volume, `X` draws a cross-section, `I` toggles the value readout under the cursor (also the crosshair button on the right; off by default). `#…/vol-mix` opens the cloud view.
+`Space` play/pause · `←` `→` step · `Home`/`End` first/latest · `/` search radars. Drag the timeline or scroll on it to scrub. Pick a date and time to browse the archive, and use LIVE to return. URLs are shareable: `#/KTLX/N0G/2h` (add `/3d` for the 3D view). `[` `]` step tilt (`Shift`+`1`–`4` jumps to a tilt), `H` hides panels, `3` toggles 3D (tilting the map with right-drag, ctrl-drag or two fingers enters it too; laying it flat leaves it), `V` toggles the 3D volume, `X` draws a cross-section, `I` toggles the value readout under the cursor (also the crosshair button on the right; off by default). `#…/vol-mix` opens the cloud view.
+
+Product shortcuts (`Shift` + a letter) jump to a product family and keep the current tilt where the family has one; if the site hasn't issued it, the next best product of that kind is used (super-res, then 8-bit, then 16-level). `R` reflectivity, `V` velocity, `S` storm-relative velocity, `Z` ZDR, `C` CC, `K` KDP, `H` hydrometeor classification, `M` composite reflectivity, `L` long-range reflectivity, `E` echo tops, `I` VIL, `P` precip rate, `A` one-hour accumulation, `T` storm-total accumulation. In the national view, `R`, `M`, `E` and `P` pick the base, composite, echo-tops and precip-type mosaics. The product list shows each family's key.
+- The **×** in the product chip takes every product off the map (radar, forecast, 3D volume): the chip reads *No Product* and its arrows are off until National, Single Site or a product key brings radar back. The link (`#/none`) keeps it that way.
+- **Right-click** the map (a right-drag still tilts it) for a small menu: the spot's coordinates and what's there (active warnings, the outlook's risk, the shown scan's value), then *View* the nearest radar, *Jump to* the nearest Amtrak train or aircraft (followed in 3D; turns trains or flights on if needed; aircraft are looked up within 150 nm of the spot), centre or zoom in there, open the NWS point forecast, copy the coordinates, or copy a link to the view.
+- **SPC outlooks**: the *SPC outlooks* card in the layers panel picks Severe storms or Fire weather, the day (each with its date) and the type; picking one shows it. While outlooks are on, a card under the legend names the outlook shown, steps the day with ‹ ›, keys the colours with SPC's own labels and gives the valid times; × hides them. Click an area for its risk. Drawn under the warnings.
 
 ## Lightning
 
@@ -87,6 +99,14 @@ MapLibre's own layers handle the globe natively. The custom WebGL layers each ne
 
 A basemap switch carries the projection inside the new style (`transformStyle`). Calling `setProjection` while a style's sources start loading left the satellite imagery never requesting tiles.
 
+The atmosphere is lit by the real sun through the style's light (`updateAtmosphereSun`). It used to wait for `isStyleLoaded()`, which stays false while any tile is still loading, so with live radar and traffic the sun was often never applied. The glow then came from MapLibre's default light, unrelated to the terminator, and could be dim or missing. It is now applied directly and retried on the next tick if the style isn't ready.
+
+## High-resolution satellite (optional)
+
+Copy `.env.example` to `.env.local` (git-ignored), set `VITE_MAPTILER_KEY` to a key from [MapTiler Cloud](https://cloud.maptiler.com/account/keys/) and restart `npm run dev`. The satellite basemap then uses MapTiler Satellite at every zoom, and the max zoom goes from 15 to 18. The key is checked once at startup. If it's missing or rejected, the map falls back to Sentinel-2 cloudless and logs a warning.
+
+The key ends up in the client bundle, as every browser map key does. In MapTiler Cloud, restrict it to your site's origins. Each 512 px tile counts against the plan's request quota, and tilted 3D views load many tiles.
+
 ## Day & night
 
 On the satellite map the Earth is lit by the real sun for the time on screen. Live, that is now. In an archive or a past scan, it is that moment, so the terminator, the night side and the sun glint on the sea show how the Earth was turned then. It is per pixel and fixed to the ground, so a city zoomed in at night stays night from any camera angle. Toggle it under Layers → Day & night.
@@ -104,6 +124,61 @@ On the satellite map the Earth is lit by the real sun for the time on screen. Li
 - **Atmosphere:** MapLibre's atmosphere light is anchored to the map and pointed at the subsolar point, so the glow at the limb is bright on the day side.
 - **Ocean:** the sea uses the same per-pixel sun, so glint, sky reflection and scattering fade out across the terminator.
 - **Map basemap:** the light map is a plain cartographic map and has no day/night.
+
+## Live traffic
+
+Toggle **Live flights (3D)** and **Amtrak trains (3D)** in the layers panel. Both draw procedurally built 3D models at real scale, so the map's zoom limit rises from 15 to 19 while either is on. Zoomed out, the traffic shows as dots (white for aircraft, blue for trains). The dots fade out between zoom 11 and 13.5 as the models become big enough to see. Click a dot for details and **Follow in 3D**, which flies a chase camera behind that aircraft or train. While following, rotate and tilt as usual, and use the scroll wheel to move the camera nearer or farther. Dragging the map or pressing Esc stops following. The camera itself is placed behind the target and the map centre stays on the ground. (Lifting the centre to a cruising aircraft's altitude makes MapLibre request full-detail tiles out to the horizon, which used to crash the page.) High up, the camera hangs back a little more, so that MapLibre's near clip plane can't cut the aircraft away.
+
+- **Flights:** `/adsb` is proxied to adsb.fi's open data API (`vite.config.ts`), because that API sends no CORS headers. The feed is polled every 5 s for a circle around the view, capped at 250 nm (the API's limit), so aircraft dots appear from about zoom 6. Between reports each aircraft is dead-reckoned from its ground speed, track and vertical rate, and eases onto each new fix. Bank comes from the turn rate and pitch from the climb gradient. Altitude is GNSS (ellipsoid +30 m for the geoid over the US) or barometric. With 3D terrain, the height above the ground is kept under exaggeration.
+- **Aircraft models** (`src/traffic/aircraft.ts`): about 200 ICAO type codes carry their real length, span, height and fuselage width, plus their layout: engines under the wings or on the tail, T-tail, high wing, props, rotors. Propeller aircraft have real propellers: a spinner and 2–6 twisted blades per hub (by type), plus a faint swept disc. The blades spin in the vertex shader about their own hub (each mesh carries its hubs; the blade vertices' material says which). Unknown types fall back to the closest variant, then to the ADS-B emitter category. About 35 airlines get livery colours (body, belly, tail) from the callsign prefix. These are low-poly stand-ins with the right proportions, not replicas: no free, redistributable models turned up that were accurate per type.
+- **Trains:** Amtraker gives each train's last position, speed and compass heading as of a fix time, refreshed every minute. Each train is snapped onto its route line, runs along it at the reported speed for up to 8 minutes, and eases onto the next fix. Each car sits on its two bogies on the line, so trains bend through curves. Each car also tilts with the grade between its bogies. The feed has no consists, so each route gets its usual equipment (`src/traffic/trains.ts`). Western long-distance trains get P42s and Superliners. Eastern long-distance trains get an ALC-42 with Viewliners and Amfleets. The Northeast Corridor gets ACS-64s with Amfleets, and Acela gets its own trainsets. The Midwest gets SC-44 Chargers with Ventures, California gets Chargers with bi-levels, and Cascades gets Talgo sets. A locomotive's nose slopes down only above a shoulder: below it the paint and stripes run straight to the front and wrap around the ends, the windscreen is a band across the slope, and the cab's side windows are separate panels on its straight sides. (Scaling the whole section down the nose bent every stripe and window along the taper.)
+- **Network and track:** `scripts/build-amtrak.mjs` turns the NTAD Amtrak Routes layer (49 routes, 700k points) into `public/amtrak/routes.json`, the per-route paths trains run on (simplified to ±0.4 m, 1.1 MB). It also writes `public/amtrak/track.json`, the same lines with track shared by several routes kept once (0.67 MB). Both load only when trains are turned on. At load, each route's corners are rounded into arcs. Route paths are also snapped onto the track lines, so trains on a route whose copy of a shared line was dropped still ride on the drawn track.
+
+From zoom 15 the track around the camera is built in 3D, within up to 3 km (rails within 900 m, ties within 500 m), so a tilted view no longer builds track out to the horizon:
+- an embankment and ballast shoulders, textured with photographed crushed stone (CC0, from ambientCG) laid out in metres on the ground, so it stays put as the view moves. The stones are drawn about twice their real size, so they still read at the closest zoom;
+- standard-gauge flat-bottom rails (head, web and foot);
+- from zoom 16.3, concrete ties with tie plates every 0.61 m, within about 450 m of the camera.
+
+The track lies on a smoothed grade: the ground along the line is averaged over about ±50 m, lifted over dips and never buried in crests. The cars use the same heights. The track is rebuilt (in about 15 ms) as the view moves a good part of that distance, and also whenever the terrain MapLibre draws under it changes, because MapLibre switches to finer tiles close in. Heights use MapLibre's earth radius (the mean radius, 6,371 km). With the equatorial value, everything sat 0.11 % too low, about 3 m at 2,400 m, and the track sank into high ground.
+- **Culling:** aircraft and trains are tested on the CPU against the view and their size on screen. Anything outside the view, or under half a pixel, isn't uploaded or drawn. Each model is a single instanced draw (`src/traffic/TrafficLayer.ts`), positioned relative to the view centre in double precision so close-ups stay steady.
+- **Materials (PBR):** aircraft and trains are shaded physically (`src/render/pbr.ts`: GGX specular, Smith geometry, Schlick Fresnel) with the real sun and the analytic sky the clouds draw. Livery paint is a smooth dielectric with a clear coat's reflectance, so it catches the sun and mirrors the sky; nacelles, propellers and rail heads are metal (the rails' web and foot rusty); windows and windscreens are dark glass; ballast, concrete ties and the embankment are rough. A little self-light at night keeps the models readable on a dark map.
+- **Static deployments** need the same `/adsb` forward to `https://opendata.adsb.fi` (any reverse proxy or edge function), or flights show as unavailable. Trains need nothing extra.
+
+## 3D buildings
+
+Toggle **3D buildings** in the layers panel (on by default; zoom 14 and closer). Footprints and heights come from OpenStreetMap in OpenMapTiles vector tiles, decoded and extruded in workers (`src/buildings/`) and drawn by `src/render/BuildingLayer.ts`:
+- **One look everywhere:** every building is drawn with its own materials. (An earlier version tinted roofs and walls from a capture of the satellite imagery on screen: it gave blotchy roofs, and a different look near the screen's edges, where the capture ran out.)
+- **Facades:** procedural, from each building's height and seed: houses in render or brick, offices in stone or concrete with window bands, towers in glass curtain walls. Windows show rooms behind the glass, and some are lit at night. OSM's `building:colour` tints them where it's tagged.
+- **Light:** shaded physically (`src/render/pbr.ts`) by the real sun with Day & night on, with sun shadows cast on the buildings and the ground.
+- **Order:** street names and house numbers lie under the buildings, and trains and aircraft draw over them.
+- **Cost:** far tiles draw only their big buildings (judged by a tile's point nearest the camera, so a tile running up to the camera never drops its small ones), and the facade detail fades out where a window would be a few pixels. The buildings render at a lower resolution while the camera moves or frames run long (the graphics tier sets the range) and are composited at full resolution with their depth.
+
+## Satellite clouds
+
+Toggle **Satellite clouds (3D)** in the layers panel. Real clouds from NOAA's GOES-East and GOES-West, drawn in 3D (`src/render/CloudLayer.ts`, data in `src/clouds/`).
+
+- **Data:** each satellite's full-disk Cloud Cover Layers product (cloud fraction in five height layers: surface–5,000 ft, 5–10k, 10–18k, 18–24k and above 24,000 ft) and Cloud Top Height, about 10 km at nadir, hourly, about 4 MB per satellite. A worker decodes them (jsfive), finds each point of a global 2048 × 1024 lat/lon grid on both satellites' fixed grids, and blends the two, weighted toward the one looking more straight down, so the hand-over has no seam. Toward the limb the data fades out. The clouds follow the time on screen: live, the latest hour; in an archive, the hour then.
+- **Rest of the world:** GOES sees only the Americas and the oceans either side. Elsewhere (Europe, Africa, Asia, Australia, the poles) the low, middle and high cloud cover of NOAA's GFS model fills in: the newest cycle's analysis or forecast for that hour, 0.25°, three fields (~2 MB) read by byte range from `noaa-gfs-bdp-pds` and decoded by a small GRIB2 reader (`src/clouds/grib2.ts`, complex packing). It's a model, not an observation, and blends into the satellite clouds where GOES coverage fades. Himawari's cloud products are on AWS too, but at 300–800 MB a file they're too big for a browser; Meteosat needs a EUMETSAT account.
+- **Rendering:** each pixel's ray is marched through the cloud heights (a shell around the globe, a slab over the flat map) at a fraction of the screen resolution (by graphics tier). A tiling 3D noise decides where inside each layer the cloud is, so 30 % cover is scattered puffs and 100 % a deck. Light comes from the real sun through a few steps toward it, with a forward-scattering lobe and a soft multiple-scattering term, warm near the terminator and faintly moonlit at night. The ground under the clouds gets their shadow. On the flat map, terrain in front hides them. Zoomed out the heights are exaggerated ×3 so the deck reads as 3D from orbit; zoomed in they're real.
+- **Under radar:** while radar data is on screen (the national mosaics, HRRR and the nowcast cover the lower 48; a single site about 300 km around it), the clouds fade away over about a second so they don't hide the radar, and come back when the view leaves it (the rest of the globe, say).
+- **With the radar's 3D storm clouds** (the Level II volume's cloud product) on, these fade out between zoom 5 and 6.2, so the storm stands on its own. Otherwise they stay all the way down to the ground.
+
+## Performance notes
+
+- **Warnings:** the pulsing glow used to set a data-driven value (a `match` on the warning level) 30 times a second, which made MapLibre re-tile the warnings source every time. Each level now has its own layers with plain values, and the pulse only runs while a warning is on screen (each step repaints the whole map).
+- **Lightning:** the flashes "happening now" update their source 30 times a second. Only those in (or near) the view are sent, so a storm elsewhere in the country no longer keeps a zoomed-in city repainting at 30 fps.
+- **Map light:** it follows the sun over the view in half-degree steps; `setLight` restyles every layer, and while panning close in it used to fire on every tick.
+- **3D track:** it used to be built for the map's whole bounds, which in a tilted view reached to the horizon: hundreds of kilometres of ballast, rails and ties, rebuilt on the main thread every time the view moved a little, and its ties re-uploaded every frame. It is now built only around the camera (see Live traffic), the rails and ties only near it, from a spatial index of the network; the ties upload once per build. The cars' heights on the grade are cached along each route instead of taking 25 terrain lookups per bogie every frame.
+- **3D buildings:** the tiles to draw were found by unprojecting a grid of 81 screen points with `map.unproject`, which with 3D terrain ray-casts the terrain mesh: over 10 ms a frame. The screen rays are now met with a level plane at the ground height of the view centre, in plain arithmetic.
+- **Clouds:** the ray march drops to 70 % of its resolution while the camera moves and sharpens when it stops.
+
+## Sky at ground level
+
+On the satellite map, the cloud layer also paints the sky above the flat map's edge: a blue zenith over a pale horizon, an orange horizon toward the sun through twilight, dark at night, and the sun's disc and glow where the sun really is for the time on screen. The sky is drawn behind the clouds and at the far plane, so terrain in front of it hides it. Far clouds fade into the horizon's haze. MapLibre's own sky and its fog over the ground take the same zenith and horizon colours (`skyColors`), so the ground blends into the sky, and go back to the dark of space zoomed out. The camera can now tilt to 85° (it was 78°), which shows about 13° of sky above the horizon at ground level: the sun is in view when it's low.
+
+## Saved settings
+
+Layer toggles (flights and trains included), radar opacity, basemap, terrain exaggeration, beam/ground mode, playback speed, the last view, and the last product (the URL hash) are kept in `localStorage` (`wxer.settings`). They are restored on the next visit. A link that carries a hash still opens what it names. Graphics quality, the probe and volume shadows keep their own `wxer.*` keys. The flyout panels always start closed: only the pills show on load, even when the saved view had the 3D volume on.
 
 ## 3D terrain
 

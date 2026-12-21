@@ -23,6 +23,8 @@ export interface GlobeView {
   t: number;
   /** camera position in unit-sphere space (only when t > 0) */
   eye: [number, number, number];
+  /** MapLibre is drawing in its globe mode (its depth buffer is then the globe's) */
+  isGlobe: boolean;
 }
 
 export function globeView(args: CustomRenderMethodInput): GlobeView {
@@ -37,7 +39,7 @@ export function globeView(args: CustomRenderMethodInput): GlobeView {
     const inv = invert(d.mainMatrix as ArrayLike<number>);
     if (inv && Math.abs(inv[11]) > 1e-12) eye = [inv[8] / inv[11], inv[9] / inv[11], inv[10] / inv[11]];
   }
-  return { flat, sphere: d.mainMatrix as ArrayLike<number>, t, eye };
+  return { flat, sphere: d.mainMatrix as ArrayLike<number>, t, eye, isGlobe };
 }
 
 /**
@@ -54,11 +56,74 @@ vec3 mercToSphere(vec2 m, float hMeters) {
 }`;
 
 /**
+ * GLSL: pixels of a morphing map. While the map blends between globe and flat
+ * (0 < globeness < 1), MapLibre draws a ground point at mix(flat clip, sphere clip,
+ * globeness) in x, y and w (its interpolateProjection). A layer that ray-casts a flat
+ * scene would then sit where the flat map *would* be, and jump when it switches to the
+ * globe. unmorph() turns a pixel of the morphing map into the pixel of the flat map that
+ * shows the same ground point (a few fixed-point steps: the mapping is close to the
+ * identity), so a flat-scene layer tracks the morph exactly. ok is false where the
+ * morphing map shows no ground (space past the globe's limb).
+ * Needs setMorph's uniforms; invL: clip → the layer's local km frame (x east, y north,
+ * z up) whose origin and scale geoK gives (mercator x, y; mercator units per km).
+ */
+export const GLSL_UNMORPH = `
+uniform mat4 u_mF;      // flat map: mercator → clip
+uniform mat4 u_mS;      // globe: unit sphere → clip
+uniform float u_morph;  // globeness while a flat scene follows the morph (0: none)
+vec3 morphSphere(vec2 m) {
+  float sx = m.x * 6.283185307 + 3.141592654;
+  float t = exp(3.141592654 - m.y * 6.283185307);
+  float d = t * t + 1.0;
+  float cy = 2.0 * t / d;
+  return vec3(sin(sx) * cy, (t * t - 1.0) / d, cos(sx) * cy);
+}
+vec2 unmorph(vec2 ndc, mat4 invL, vec3 geoK, out bool ok) {
+  ok = true;
+  if (u_morph <= 0.0) return ndc;
+  vec2 q = ndc;
+  float err = 1.0;
+  for (int i = 0; i < 6; i++) {
+    vec4 a = invL * vec4(q, -1.0, 1.0);
+    vec4 b = invL * vec4(q, 1.0, 1.0);
+    vec3 ra = a.xyz / a.w, rb = b.xyz / b.w;
+    if (rb.z >= ra.z) break; // the flat ray misses the ground
+    vec3 G = mix(ra, rb, ra.z / (ra.z - rb.z));
+    vec2 m = vec2(geoK.x + G.x * geoK.z, geoK.y - G.y * geoK.z);
+    vec4 cf = u_mF * vec4(m, 0.0, 1.0);
+    vec4 cs = u_mS * vec4(morphSphere(m), 1.0);
+    vec3 c = mix(cf.xyw, cs.xyw, u_morph);
+    if (c.z <= 0.0) break;
+    vec2 dq = ndc - c.xy / c.z;
+    err = length(dq);
+    q += dq;
+    if (err < 1e-4) break;
+  }
+  ok = err < 0.01;
+  return q;
+}`;
+
+/** set GLSL_UNMORPH's uniforms: follow the morph when a flat scene is drawn on a morphing map */
+export function setMorph(
+  g: WebGL2RenderingContext,
+  loc: (n: string) => WebGLUniformLocation | null,
+  gv: GlobeView,
+  flatScene: boolean,
+) {
+  g.uniformMatrix4fv(loc('u_mF'), false, new Float32Array(gv.flat));
+  g.uniformMatrix4fv(loc('u_mS'), false, new Float32Array(gv.sphere));
+  g.uniform1f(loc('u_morph'), flatScene && gv.isGlobe ? gv.t : 0);
+}
+
+/** above this globeness the layers draw the globe itself; below, the flat scene, unmorphed */
+export const GLOBE_MODE_T = 0.995;
+
+/**
  * GLSL: the sea-level point under a pixel and the direction toward the eye there.
  * Needs uniforms u_invP (flat: clip → local km), u_invS (globe: clip → unit sphere),
  * u_gmode (1 on the globe), u_geoK (local frame origin mercator x, y; mercator per km).
  */
-export const GLSL_SEA = `
+export const GLSL_SEA = GLSL_UNMORPH + `
 // The sea-level point under a pixel, in the local km frame (x east, y north, z up),
 // and the direction toward the eye there. Flat map: the ray meets the plane z = 0.
 // Globe: the ray meets the unit-sphere planet; the hit is turned into the local frame
@@ -69,11 +134,13 @@ uniform int u_gmode;     // 1 on the globe
 uniform vec3 u_geoK;     // origin mercator x, y; mercator units per km
 bool seaPoint(vec2 ndc, out vec3 P, out vec3 V) {
   if (u_gmode == 0) {
+    bool ok;
+    ndc = unmorph(ndc, u_invP, u_geoK, ok);
     vec4 n4 = u_invP * vec4(ndc, -1.0, 1.0);
     vec4 f4 = u_invP * vec4(ndc, 1.0, 1.0);
     vec3 ro = n4.xyz / n4.w;
     vec3 rd = normalize((f4.xyz * n4.w - n4.xyz * f4.w) * sign(n4.w));
-    bool hit = rd.z < -1e-5;
+    bool hit = ok && rd.z < -1e-5;
     P = ro + rd * (hit ? -ro.z / rd.z : 1e7);
     V = -rd;
     return hit;

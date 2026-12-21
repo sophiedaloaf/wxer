@@ -9,7 +9,16 @@ export class DecoderPool {
   private seq = 0;
   private pending = new Map<number, Pending>();
   private cache = new Map<string, Promise<L3Product>>();
-  private maxCache = 400;
+  /** decoded bytes per cached url (0 while in flight) */
+  private sizes = new Map<string, number>();
+  private bytes = 0;
+  /**
+   * Byte budget, not an entry count: super-res products are ~1.3 MB each, so a few
+   * hundred entries left over from other sites and products could pin half a gigabyte.
+   * The current timeline (≤ 90 scans) always fits.
+   */
+  private maxBytes = 192 * 1024 * 1024;
+  private maxEntries = 400;
 
   constructor(size = Math.min(4, Math.max(2, (navigator.hardwareConcurrency || 4) - 1))) {
     for (let i = 0; i < size; i++) {
@@ -38,9 +47,33 @@ export class DecoderPool {
       this.pending.set(id, { resolve, reject });
       this.workers[this.next++ % this.workers.length].postMessage({ id, url });
     });
-    p.catch(() => this.cache.delete(url));
     this.cache.set(url, p);
-    while (this.cache.size > this.maxCache) this.cache.delete(this.cache.keys().next().value!);
+    this.sizes.set(url, 0);
+    p.then(
+      (prod) => {
+        if (this.cache.get(url) !== p) return;
+        const n = prod.data.byteLength;
+        this.bytes += n - (this.sizes.get(url) ?? 0);
+        this.sizes.set(url, n);
+        this.trim();
+      },
+      () => {
+        if (this.cache.get(url) === p) this.evict(url);
+      },
+    );
+    this.trim();
     return p;
+  }
+
+  private evict(url: string) {
+    this.cache.delete(url);
+    this.bytes -= this.sizes.get(url) ?? 0;
+    this.sizes.delete(url);
+  }
+
+  private trim() {
+    // oldest first; never the newest entry
+    while ((this.bytes > this.maxBytes || this.cache.size > this.maxEntries) && this.cache.size > 1)
+      this.evict(this.cache.keys().next().value!);
   }
 }

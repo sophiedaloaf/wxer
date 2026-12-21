@@ -24,7 +24,7 @@ import type { CustomLayerInterface, CustomRenderMethodInput, Map as MlMap } from
 import * as maplibregl from 'maplibre-gl';
 import { sunPosition } from '../level2/prep.ts';
 import { GLSL_SUN, sunEcef } from '../sun.ts';
-import { GLSL_SEA as SEA, globeView } from '../render/globe.ts';
+import { GLOBE_MODE_T, GLSL_SEA as SEA, globeView, setMorph } from '../render/globe.ts';
 import { BLOCK, MarineStore, spacingFor, type SeaGrid } from './marine.ts';
 
 /** water kinds that are not open sea (no swell, a fetch-limited chop) */
@@ -67,6 +67,38 @@ vec2 waterMask(vec3 C, vec3 B) {
   return vec2(clamp(x + y, 0.0, 1.0), y > x ? 1.0 : 0.0);
 }`;
 
+/**
+ * Value noise on an integer hash (PCG). The old float hash, fract(p·(123.34, 456.21)),
+ * repeated every 50 cells and fell apart far from the origin (the product ran out of
+ * float precision), so patterns tiled and changed character along hard lines.
+ */
+const NOISE = `
+uint pcg(uint v) {
+  uint s = v * 747796405u + 2891336453u;
+  uint w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
+  return (w >> 22u) ^ w;
+}
+float hash(vec2 p) {
+  ivec2 i = ivec2(p);
+  return float(pcg(uint(i.x) + pcg(uint(i.y)))) * (1.0 / 4294967296.0);
+}
+float hash3(vec3 p) {
+  ivec3 i = ivec3(p);
+  return float(pcg(uint(i.x) + pcg(uint(i.y) + pcg(uint(i.z))))) * (1.0 / 4294967296.0);
+}
+float vnoise(vec2 p) {
+  vec2 i = floor(p), f = fract(p);
+  vec2 u = f * f * (3.0 - 2.0 * f);
+  return mix(mix(hash(i), hash(i + vec2(1, 0)), u.x), mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), u.x), u.y);
+}
+float vnoise3(vec3 p) {
+  vec3 i = floor(p), f = fract(p);
+  vec3 u = f * f * (3.0 - 2.0 * f);
+  float a = mix(mix(hash3(i), hash3(i + vec3(1, 0, 0)), u.x), mix(hash3(i + vec3(0, 1, 0)), hash3(i + vec3(1, 1, 0)), u.x), u.y);
+  float b = mix(mix(hash3(i + vec3(0, 0, 1)), hash3(i + vec3(1, 0, 1)), u.x), mix(hash3(i + vec3(0, 1, 1)), hash3(i + vec3(1, 1, 1)), u.x), u.y);
+  return mix(a, b, u.z);
+}`;
+
 
 const SHADE_FS = `#version 300 es
 precision highp float;
@@ -91,6 +123,7 @@ uniform sampler2D u_wB;  // wind-sea height, wind toward (e, n) m/s, wind-sea pe
 uniform sampler2D u_base;
 uniform sampler2D u_screen;
 uniform vec2 u_texel;    // one shading texel in screen uv
+uniform vec2 u_px;       // one full-resolution pixel in screen uv
 uniform int u_nFlash;
 uniform vec4 u_flash[8]; // x, y km, brightness
 out vec4 frag;
@@ -100,17 +133,11 @@ const float G = 9.81;
 ${MASK}
 ${SEA}
 ${GLSL_SUN}
+${NOISE}
+uniform float u_lodK;    // shading texel → the still frame's texel (LOD of the global patterns)
+uniform vec4 u_wgeo;     // the view's wave geometry: swell propagation (e, n), wind toward (e, n)
+uniform vec3 u_wlen;     // longest wavelength (m), wind-sea wavelength (m), wind speed (m/s)
 
-float hash(vec2 p) {
-  p = fract(p * vec2(123.34, 456.21));
-  p += dot(p, p + 45.32);
-  return fract(p.x * p.y);
-}
-float vnoise(vec2 p) {
-  vec2 i = floor(p), f = fract(p);
-  vec2 u = f * f * (3.0 - 2.0 * f);
-  return mix(mix(hash(i), hash(i + vec2(1, 0)), u.x), mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), u.x), u.y);
-}
 // fbm whose octaves fade to their mean before they get finer than ~4 shading texels
 float fbmLod(vec2 p, float texelsPerUnit) {
   float s = 0.0, a = 0.5, wsum = 0.0, scale = 1.0;
@@ -127,6 +154,59 @@ vec2 rot(vec2 d, float a) {
   return vec2(d.x * cos(a) - d.y * sin(a), d.x * sin(a) + d.y * cos(a));
 }
 
+// fbmLod over the planet (X: the point on the Earth in km, Earth-centred)
+float fbm3Lod(vec3 p, float texelsPerUnit) {
+  float s = 0.0, a = 0.5, wsum = 0.0, scale = 1.0;
+  for (int i = 0; i < 5; i++) {
+    float keep = 1.0 - smoothstep(0.12, 0.25, scale / max(texelsPerUnit, 1e-6));
+    s += a * (keep * vnoise3(p * scale + float(i) * 17.1) + (1.0 - keep) * 0.5);
+    wsum += a;
+    scale *= 2.03;
+    a *= 0.5;
+  }
+  return s / wsum;
+}
+
+// Wind roughness at every scale, from mesoscale gust fields 100+ km across down to
+// sub-km cat's paws: the mottling that sun-glint satellite imagery shows, and the only
+// texture a sea has once its waves are far below a pixel. Each octave fades in once it
+// spans a few texels (finer would shimmer as the view moves); octaves are rotated
+// against one another so value noise's lattice doesn't show. Fixed to the planet (X,
+// Earth-centred km), not to the view: turning the globe moves it with the map.
+// Returns ~0…1 around 0.5.
+float farRough(vec3 X, float kmPerTexel) {
+  const mat3 R = mat3(0.0, 0.8, 0.6, -0.8, 0.36, -0.48, -0.6, -0.48, 0.64);
+  vec3 q = X;
+  float s = 0.0, a = 1.0, wsum = 0.0, period = 160.0;
+  for (int i = 0; i < 9; i++) {
+    float keep = smoothstep(2.5, 5.0, period / kmPerTexel);
+    if (keep > 0.0) s += a * mix(0.5, vnoise3(q / period + float(i) * 5.3), keep);
+    else s += a * 0.5;
+    wsum += a;
+    q = R * q;
+    period *= 0.5;
+    a *= 0.62;  // a flatter spectrum than fbm's ½: the finer scales still read
+  }
+  return clamp((s / wsum - 0.5) * 2.4 + 0.5, 0.0, 1.0);
+}
+
+// The imagery's colour under the water, smoothed over ~8 pixels and from water pixels
+// only (no land colour at the coast). Squared below for the body colour, the
+// imagery's JPEG blocks (16 px chroma blocks) would otherwise show as a grid of squares.
+vec3 waterBase(vec2 uv, vec3 B0) {
+  vec3 acc = B0 * 2.0;
+  float wsum = 2.0;
+  for (int i = 0; i < 12; i++) {
+    float ang = float(i) * 0.5236 + (i >= 6 ? 0.2618 : 0.0);
+    vec2 q = uv + vec2(cos(ang), sin(ang)) * u_px * (i < 6 ? 4.0 : 8.0);
+    vec3 b = texture(u_base, q).rgb;
+    float w = waterMask(texture(u_screen, q).rgb, b).x * (i < 6 ? 1.0 : 0.6);
+    acc += b * w;
+    wsum += w;
+  }
+  return acc / wsum;
+}
+
 // ---- The sea surface, after afl_ext's "Very fast procedural ocean" (Shadertoy MdXyzX):
 // waves shaped exp(sin x − 1) (sharp crests, broad troughs), each one dragging the
 // sample point of the next, so they bunch and fold into one another. Here the first
@@ -134,17 +214,21 @@ vec2 rot(vec2 d, float a) {
 // weaker (×0.8) and turn toward the wind, and every wave moves at its deep-water speed.
 float gK0;       // wavenumber of the first wave (rad/m)
 int gN;          // waves the shading can resolve
-float gRes;      // fractional count of resolvable waves: each fades in over 3 steps
+float gRes;      // fractional count of resolvable waves: each fades in over 5 steps
 vec2 gSwell, gWind;
 float gSplit;    // wavenumber where the swell's direction hands over to the wind's
 float gSpread;
 const float DRAG = 0.38;
 
 float seaH(vec2 p) {
+  // bend the wavefronts a little over a few wavelengths: a set of straight sines
+  // otherwise interferes into a lattice that visibly tiles
+  vec2 wq = p * gK0 / 18.85;
+  p += (vec2(vnoise(wq), vnoise(wq + 19.1)) - 0.5) * (6.0 / gK0);
   float k = gK0, w = 1.0, sum = 0.0, ws = 0.0, it = 0.0;
   for (int i = 0; i < 26; i++) {
     if (i >= gN) break;
-    float keep = clamp((gRes - float(i)) / 3.0, 0.0, 1.0);
+    float keep = clamp((gRes - float(i)) / 5.0, 0.0, 1.0);
     vec2 base = k < gSplit ? gSwell : gWind;
     vec2 d = rot(base, gSpread * sin(it) * (k < gSplit ? 0.7 : 1.0));
     float x = dot(d, p) * k + sqrt(G * k) * u_time + it;
@@ -243,19 +327,45 @@ void main() {
   }
   float Hs = sqrt(swH * swH + wwH * wwH);
 
+  // The point on the planet (Earth-centred km) and east/north there: the patterns seen
+  // from afar hang on this, so they stay put on the map however the view turns
+  float la = radians(lat), lo = radians(lon);
+  vec3 up3 = vec3(cos(la) * cos(lo), cos(la) * sin(lo), sin(la));
+  vec3 X = up3 * 6371.0;
+  vec3 east3 = vec3(-sin(lo), cos(lo), 0.0);
+  vec3 north3 = cross(up3, east3);
+  vec3 w3 = east3 * wD.x + north3 * wD.y;
+
   // Roughness: the patterns that give a real sea its texture from above, each scale
   // fading to its mean before it gets too fine for the shading to show (no shimmer)
-  vec2 along = vec2(dot(pm, wD), dot(pm, vec2(-wD.y, wD.x)));  // metres along / across the wind
+  // the wave-scale patterns run along the view's wind (one direction for the view: a
+  // per-pixel direction bends them, hardest far from the frame's origin)
+  vec2 wV = u_wgeo.zw;
+  vec2 along = vec2(dot(pm, wV), dot(pm, vec2(-wV.y, wV.x)));  // metres along / across the wind
   float fpc = max(fp, 1e-3);
+  // the planet-fixed patterns take their level of detail from the still frame's
+  // resolution, so they don't change as the shading resolution drops in motion
+  float fpG = max(fp * u_lodK, 1e-3);
   float Ue = max(U, 1.0);
-  // gusts: km-scale patches of rougher sea drifting with the wind
-  vec2 drift = wD * u_time * Ue * 0.001;  // km
-  float gust = 0.55 + 0.9 * fbmLod((P.xy - drift) / 5.0, 5000.0 / fpc);
+  // gusts: km-scale patches of rougher sea drifting with the wind. Two copies, each
+  // drifting for a while and cross-faded: the drift stays bounded (a drift that grows
+  // forever shears the pattern wherever the wind varies)
+  const float GT = 1000.0;  // s, divides u_time's wrap
+  float gp = u_time / GT;
+  float g1 = fract(gp), g2 = fract(gp + 0.5);
+  vec3 dr = w3 * (Ue * 0.001 * GT);
+  float gA = fbm3Lod((X - dr * (g1 - 0.5)) / 5.0, 5000.0 / fpG);
+  float gB = fbm3Lod((X - dr * (g2 - 0.5)) / 5.0 + 31.7, 5000.0 / fpG);
+  float gw = 1.0 - abs(2.0 * g1 - 1.0);
+  float gm = mix(gB, gA, gw);
+  // the cross-fade flattens the mix midway; restore its spread
+  gm = 0.5 + (gm - 0.5) / sqrt(gw * gw + (1.0 - gw) * (1.0 - gw));
+  float gust = 0.55 + 0.9 * clamp(gm, 0.0, 1.0);
   // cat's paws: gust fronts a few hundred metres across, stretched along the wind
-  vec2 al = along - vec2(u_time * Ue * 0.8, 0.0);
+  vec2 al = along - vec2(u_time * max(u_wlen.z, 1.0) * 0.8, 0.0);  // the view's wind: no shear
   float paws = fbmLod(al / vec2(700.0, 260.0) + 11.0, 260.0 / fpc);
   // wind streaks (Langmuir windrows): rows along the wind, tens of metres apart
-  float sp = 10.0 + 4.5 * U;
+  float sp = 10.0 + 4.5 * u_wlen.z;  // the view's wind (a spacing per pixel kinks the rows)
   float rowsK = (1.0 - smoothstep(sp / 7.0, sp / 3.5, fp)) * smoothstep(2.0, 5.0, U);
   float rows = 0.5 + 0.5 * sin(6.2832 * along.y / sp + 4.0 * vnoise(al / vec2(sp * 9.0, sp * 1.5)));
   rows = mix(0.5, rows * (0.4 + 0.6 * vnoise(al / vec2(sp * 14.0, sp * 3.0) + 3.1)), rowsK);
@@ -264,13 +374,26 @@ void main() {
   float slick = smoothstep(0.66, 0.74, sl) * (1.0 - smoothstep(4.0, 9.0, U));
   slick = mix(slick, 0.06 * (1.0 - smoothstep(4.0, 9.0, U)), smoothstep(25.0, 60.0, fp));
   float rough = gust * mix(0.55, 1.45, paws) * mix(0.75, 1.25, rows) * (1.0 - 0.7 * slick);
+  // the large-scale mottling: full strength where the finer patterns above are gone,
+  // a light touch close up where they carry the texture
+  float far = farRough(X, fpG / 1000.0);
+  float farK = mix(0.4, 1.0, smoothstep(100.0, 400.0, fpG));
+  rough *= mix(1.0, mix(0.65, 1.45, far), farK);
 
-  // the wave set: longest wave from whichever system dominates
-  float Ls = G * swT * swT / (2.0 * PI), Lw = G * wwT * wwT / (2.0 * PI);
-  float L0 = swH > wwH * 0.6 ? max(Ls, Lw) : Lw;
+  // The wave set: one geometry for the whole view (directions, longest wavelength,
+  // sampled at the frame's origin). Phases run k·x from the origin: per pixel, a
+  // wavelength or direction that changes across the view kinks the wavefronts (along
+  // the data grid's cells) and a which-system-dominates switch tears them along a line.
+  float L0 = u_wlen.x, Lw = u_wlen.y;
+  if (kind > 0.5) {
+    // lakes: a fetch-limited chop for the view's wind
+    float tl = clamp(0.35 * u_wlen.z, 1.0, 4.0);
+    Lw = G * tl * tl / (2.0 * PI);
+    L0 = Lw;
+  }
   gK0 = 2.0 * PI / L0;
-  gSwell = swH > 0.02 ? swD : wD;
-  gWind = wD;
+  gSwell = kind > 0.5 ? u_wgeo.zw : u_wgeo.xy;
+  gWind = u_wgeo.zw;
   gSplit = 2.0 * PI / (Lw * 1.3);
   gSpread = radians(55.0);
   // level of detail: waves down to ~6 shading texels a wavelength (fewer: they'd alias)
@@ -311,7 +434,8 @@ void main() {
   // the water body: deep-blue scattering, brighter toward the crests and in sunlight;
   // on satellite imagery, the real colour under the water (shallows, sediment)
   vec3 scatter = vec3(0.0293, 0.0698, 0.1717) * (0.35 + 1.1 * sunUp * dayL + 0.05) * mix(0.08, 1.0, dayL) * (0.55 + 0.9 * hc);
-  vec3 body = mix(scatter, B * B * 1.6 * (0.6 + 0.6 * hc), u_useBase);
+  vec3 Bs = u_useBase > 0.0 ? waterBase(v_uv, B) : B;
+  vec3 body = mix(scatter, Bs * Bs * 1.6 * (0.6 + 0.6 * hc), u_useBase);
   vec3 col = F * skyCol(R) + (1.0 - F) * body;
   // sun glint; seen from far off (waves below a pixel) it's a broad sheen, kept soft
   // so it reads as light on water rather than a flat white patch
@@ -341,6 +465,10 @@ void main() {
     col += vec3(0.75, 0.82, 1.0) * E * (0.15 + 0.6 * F + 0.3 * min(glint(N, V, Lf, a2), 20.0));
   }
 
+  // rough patches scatter the sky and sun differently from smooth ones: the mottling
+  // shows as light and dark patches across the whole sea, not only in the glint
+  col *= 1.0 + 0.36 * farK * (far - 0.5);
+
   // tone map, then grade to the basemap (a dark map gets a darker, quieter sea)
   col = aces(col * u_grade.x);
   float lum = dot(col, vec3(0.2126, 0.7152, 0.0722));
@@ -368,16 +496,7 @@ uniform float u_detail;  // strength
 out vec4 frag;
 ${MASK}
 ${SEA}
-float hash(vec2 p) {
-  p = fract(p * vec2(123.34, 456.21));
-  p += dot(p, p + 45.32);
-  return fract(p.x * p.y);
-}
-float vnoise(vec2 p) {
-  vec2 i = floor(p), f = fract(p);
-  vec2 u = f * f * (3.0 - 2.0 * f);
-  return mix(mix(hash(i), hash(i + vec2(1, 0)), u.x), mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), u.x), u.y);
-}
+${NOISE}
 vec2 rot(vec2 d, float a) {
   return vec2(d.x * cos(a) - d.y * sin(a), d.x * sin(a) + d.y * cos(a));
 }
@@ -432,6 +551,9 @@ void main() {
 
 export type OceanBasemap = 'dark' | 'light' | 'satellite';
 
+/** Below this (view) zoom no wave is drawn: the sea is colour and roughness patterns. */
+const STILL_ZOOM = 9.5;
+
 // One natural sea, graded to each basemap: exposure, saturation, lift toward white.
 // Satellite shows it as is (over the imagery's own water colour); the dark map gets a
 // darker, quieter sea that sits in its theme; the light map a pale one.
@@ -440,6 +562,59 @@ const PALETTES: Record<OceanBasemap, { grade: [number, number, number]; useBase:
   light: { grade: [1.8, 0.5, 0.62], useBase: 0, sky: 1, sun: 1.2 },
   satellite: { grade: [1.1, 1, 0], useBase: 0.55, sky: 0.75, sun: 2.4 },
 };
+
+interface WaveGeo {
+  swD: [number, number];
+  wD: [number, number];
+  /** longest wavelength drawn, wind-sea wavelength (m) */
+  L0: number;
+  Lw: number;
+  /** wind speed (m/s) */
+  U: number;
+}
+
+/**
+ * The wave geometry for the view: the sea state at the grid point nearest (lon, lat)
+ * that has data (the shader's defaults without any), reduced to what the wave set needs.
+ * Mirrors the shader's per-pixel sea state.
+ */
+function waveGeometry(gr: SeaGrid | null, lon: number, lat: number): WaveGeo {
+  let A = [0.8, -0.7, 0.7, 8], B = [0.4, -4, 4, 3.5];
+  if (gr && gr.w > 0 && gr.h > 0) {
+    const fx = gr.w > 1 ? ((lon - gr.lon0) / (gr.lon1 - gr.lon0)) * (gr.w - 1) : 0;
+    const fy = gr.h > 1 ? ((lat - gr.lat0) / (gr.lat1 - gr.lat0)) * (gr.h - 1) : 0;
+    let best = -1, bd = Infinity;
+    for (let j = 0; j < gr.h; j++)
+      for (let i = 0; i < gr.w; i++) {
+        const n = j * gr.w + i;
+        if (!Number.isFinite(gr.a[n * 4]) || !Number.isFinite(gr.b[n * 4 + 1])) continue;
+        const d = (i - fx) ** 2 + (j - fy) ** 2;
+        if (d < bd) (bd = d), (best = n);
+      }
+    if (best >= 0) {
+      A = Array.from(gr.a.subarray(best * 4, best * 4 + 4));
+      B = Array.from(gr.b.subarray(best * 4, best * 4 + 4));
+      for (let q = 0; q < 4; q++) if (!Number.isFinite(A[q])) A[q] = 0;
+      for (let q = 0; q < 4; q++) if (!Number.isFinite(B[q])) B[q] = 0;
+    }
+  }
+  const G = 9.81;
+  const swH = A[0], wwH = B[0];
+  const sl = Math.hypot(A[1], A[2]);
+  const swDir: [number, number] = sl > 1e-3 ? [A[1] / sl, A[2] / sl] : [0, 1];
+  const swT = Math.min(22, Math.max(4, A[3]));
+  const U = Math.hypot(B[1], B[2]);
+  const wD: [number, number] = U > 0.2 ? [B[1] / U, B[2] / U] : swDir;
+  const wwT = B[3] > 0.5 ? B[3] : Math.min(9, Math.max(1.5, 0.75 * U));
+  const Ls = (G * swT * swT) / (2 * Math.PI), Lw = (G * wwT * wwT) / (2 * Math.PI);
+  return {
+    swD: swH > 0.02 ? swDir : wD,
+    wD,
+    L0: swH > wwH * 0.6 ? Math.max(Ls, Lw) : Lw,
+    Lw,
+    U,
+  };
+}
 
 export interface OceanFlash {
   lat: number;
@@ -475,6 +650,8 @@ export class OceanLayer implements CustomLayerInterface {
   scale = 0.5;
   minScale = 0.3;
   maxScale = 0.75;
+  /** shading resolution zoomed out with the camera at rest (see STILL_ZOOM) */
+  stillScale = 1;
   /** strength of the full-resolution short-wave detail (0 off) */
   detail = 1;
   /** light the sea by the real sun per pixel (day and night across the view) */
@@ -502,6 +679,8 @@ export class OceanLayer implements CustomLayerInterface {
   private shadeSize = [0, 0];
   private baseOk = false;
   private origin = { x: 0, y: 0, k: 1, set: false };
+  private waveGeo: WaveGeo | null = null;
+  private waveGeoGrid: SeaGrid | null = null;
   private texA?: WebGLTexture;
   private texB?: WebGLTexture;
   private grid: SeaGrid | null = null;
@@ -570,6 +749,7 @@ export class OceanLayer implements CustomLayerInterface {
     this.size = [0, 0];
     this.shadeSize = [0, 0];
     map.on('moveend', this.scheduleBlocks);
+    map.on('moveend', this.settle);
     map.on('idle', this.scheduleBlocks);
     this.marine.onData = () => {
       this.gridKey = '';
@@ -583,6 +763,7 @@ export class OceanLayer implements CustomLayerInterface {
   onRemove(_map: MlMap, gl: WebGLRenderingContext | WebGL2RenderingContext) {
     const g = gl as WebGL2RenderingContext;
     this.map?.off('moveend', this.scheduleBlocks);
+    this.map?.off('moveend', this.settle);
     this.map?.off('idle', this.scheduleBlocks);
     clearTimeout(this.tick);
     clearTimeout(this.blocksTimer);
@@ -604,18 +785,22 @@ export class OceanLayer implements CustomLayerInterface {
     const map = this.map;
     let delay = 500;
     if (map && this.visible && this.blocks && !document.hidden) {
-      // tilting brings the near sea closer: count it as extra zoom at the bottom of the view
-      const z = map.getZoom() + Math.log2(1 + 1.5 * Math.sin((map.getPitch() * Math.PI) / 180));
+      const z = this.viewZoom();
       const flashing = performance.now() - this.flashAt < 300 && this.flashes.length > 0;
       if (flashing || z >= 12) {
         delay = 1000 / this.fps;
         map.triggerRepaint();
-      } else if (z >= 9.5) {
+      } else if (z >= STILL_ZOOM) {
         delay = 250;
         map.triggerRepaint();
       }
     }
     this.tick = window.setTimeout(this.animate, delay);
+  };
+
+  /** The camera came to rest: one more frame, at the still resolution (frameScale). */
+  private settle = () => {
+    if (this.visible && this.stillScale > this.scale) this.map?.triggerRepaint();
   };
 
   private scheduleBlocks = () => {
@@ -711,7 +896,8 @@ export class OceanLayer implements CustomLayerInterface {
         this.params(g, g.NEAREST);
       }
     }
-    const sw = Math.max(1, Math.round(w * this.scale)), sh = Math.max(1, Math.round(h * this.scale));
+    const s = this.frameScale();
+    const sw = Math.max(1, Math.round(w * s)), sh = Math.max(1, Math.round(h * s));
     if (this.shadeSize[0] !== sw || this.shadeSize[1] !== sh) {
       this.shadeSize = [sw, sh];
       g.bindTexture(g.TEXTURE_2D, this.texShade!);
@@ -753,12 +939,24 @@ export class OceanLayer implements CustomLayerInterface {
     const k = mc.meterInMercatorCoordinateUnits() * 1000;
     const o = this.origin;
     const farKm = o.set ? Math.hypot(mc.x - o.x, mc.y - o.y) / k : Infinity;
-    if (farKm > 400 || (farKm > 50 && map.getZoom() < 10)) this.origin = { x: mc.x, y: mc.y, k, set: true };
+    const zNow = map.getZoom();
+    // close in, phases far from the origin run out of float precision: re-centre sooner
+    if (farKm > 400 || (farKm > 50 && zNow < 10) || (farKm > 25 && zNow >= 10)) {
+      this.origin = { x: mc.x, y: mc.y, k, set: true };
+      this.waveGeo = null;
+    }
     const O = this.origin;
+    // the view's wave geometry, sampled at the origin: renewed with the origin, or when
+    // the sea state updates while the waves are too small to see (a change shifts phases)
+    if (!this.waveGeo || (this.grid !== this.waveGeoGrid && zNow < 10)) {
+      this.waveGeo = waveGeometry(this.grid, c.lng, c.lat);
+      this.waveGeoGrid = this.grid;
+    }
     const model = [O.k, 0, 0, 0, 0, -O.k, 0, 0, 0, 0, O.k, 0, O.x, O.y, 0, 1];
-    // on the globe (past halfway into it), shade the sphere; otherwise the flat sea plane
+    // on the globe, shade the sphere; otherwise the flat sea plane, following the map's
+    // morph between them (see GLSL_UNMORPH)
     const gv = globeView(args);
-    const gmode = gv.t > 0.5 ? 1 : 0;
+    const gmode = gv.t > GLOBE_MODE_T ? 1 : 0;
     const inv = invert(mul(gv.flat, model));
     const invS = gmode ? invert(gv.sphere) : inv;
     if (!inv || !invS) return;
@@ -767,6 +965,7 @@ export class OceanLayer implements CustomLayerInterface {
       g.uniformMatrix4fv(U('u_invS'), false, new Float32Array(invS));
       g.uniform1i(U('u_gmode'), gmode);
       g.uniform3f(U('u_geoK'), O.x, O.y, O.k);
+      setMorph(g, U, gv, !gmode);
     };
 
     // 1. shading at reduced resolution
@@ -799,6 +998,12 @@ export class OceanLayer implements CustomLayerInterface {
     g.uniform1f(L('u_skyK'), pal.sky);
     g.uniform1f(L('u_sunK'), pal.sun);
     g.uniform3f(L('u_geo'), O.x, O.y, O.k);
+    const wg = this.waveGeo!;
+    g.uniform4f(L('u_wgeo'), wg.swD[0], wg.swD[1], wg.wD[0], wg.wD[1]);
+    g.uniform3f(L('u_wlen'), wg.L0, wg.Lw, wg.U);
+    // planet-fixed patterns: level of detail from the still frame's resolution
+    const sScale = this.shadeSize[0] / Math.max(1, vp[2]);
+    g.uniform1f(L('u_lodK'), sScale / Math.max(sScale, this.stillScale));
     const gr = this.grid;
     g.uniform1f(L('u_hasData'), gr ? 1 : 0);
     if (gr) {
@@ -806,6 +1011,7 @@ export class OceanLayer implements CustomLayerInterface {
       g.uniform2f(L('u_gridN'), gr.w, gr.h);
     }
     g.uniform2f(L('u_texel'), 1 / this.shadeSize[0], 1 / this.shadeSize[1]);
+    g.uniform2f(L('u_px'), 1 / Math.max(1, vp[2]), 1 / Math.max(1, vp[3]));
     this.bindTex(g, 0, this.texA!, L('u_wA'));
     this.bindTex(g, 1, this.texB!, L('u_wB'));
     this.bindTex(g, 2, this.texBase!, L('u_base'));
@@ -845,6 +1051,25 @@ export class OceanLayer implements CustomLayerInterface {
     g.activeTexture(g.TEXTURE0);
     g.enable(g.BLEND);
     g.blendFunc(g.ONE, g.ONE_MINUS_SRC_ALPHA);
+  }
+
+  /**
+   * This frame's shading resolution. Zoomed out with the camera at rest, every wave is
+   * far below a pixel: the shading only draws colour and roughness patterns, costs
+   * little, and the map isn't repainting for the sea (see animate). Shade those frames
+   * at (near) full resolution: upscaled, the patterns and the imagery under the water
+   * went soft and blocky. The adaptive scale still governs moving and close-up views.
+   */
+  private frameScale(): number {
+    const map = this.map;
+    if (!map || map.isMoving() || this.viewZoom() >= STILL_ZOOM) return this.scale;
+    return Math.max(this.scale, this.stillScale);
+  }
+
+  /** Zoom, counting tilt as extra zoom toward the bottom of the view (the near sea). */
+  private viewZoom(): number {
+    const map = this.map!;
+    return map.getZoom() + Math.log2(1 + 1.5 * Math.sin((map.getPitch() * Math.PI) / 180));
   }
 
   /** Lower the shading resolution when frames come slowly, raise it when there's room. */

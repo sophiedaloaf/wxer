@@ -108,6 +108,8 @@ export class VolumePlayer {
   private lastTrend: Trend | null = null;
   private trendAt = 0;
   private pairId = '';
+  /** later scan of the pair shown last ('' when the last frame was not a pair) */
+  private pairB = '';
   private pairAt = 0;
   private pushed = { id: '', dt0: NaN, dt1: NaN, w: NaN };
   private primaryKey = '';
@@ -507,12 +509,18 @@ export class VolumePlayer {
     return this.list[i + d]?.key;
   }
 
-  /** Best motion field to move a lone volume with. */
-  private motionOf(e: Entry): MotionField | null {
+  /**
+   * Best motion field to move a lone volume with. Projected forward, prefer the motion
+   * toward the next scan: it is the one the (e, next) pair will use, so the cloud does
+   * not shift when interpolation takes over. Backward (or live), the motion into e.
+   */
+  private motionOf(e: Entry, forward = false): MotionField | null {
     if (!this.smooth) return null;
     const prev = this.neighbour(e, -1);
     const next = this.neighbour(e, 1);
-    return (prev && this.motions.get(`${prev}|${e.key}`)) || (next && this.motions.get(`${e.key}|${next}`)) || null;
+    const into = prev ? this.motions.get(`${prev}|${e.key}`) : undefined;
+    const out = next ? this.motions.get(`${e.key}|${next}`) : undefined;
+    return (forward ? out ?? into : into ?? out) ?? null;
   }
 
   // ---------------------------------------------------------------------------
@@ -542,8 +550,10 @@ export class VolumePlayer {
     }
 
     const single = (e: Entry): SingleCfg => {
-      const m = this.motionOf(e);
-      return { e, m, id: `${e.key}|${m ? 'm' : '-'}` };
+      const m = this.motionOf(e, !this.live && T > e.refTime);
+      // the id names the motion field: switching fields moves the cloud, so it must morph
+      const mk = !m ? '-' : m === this.motions.get(`${e.key}|${this.neighbour(e, 1)}`) ? 'f' : 'b';
+      return { e, m, id: `${e.key}|${mk}` };
     };
     const dtOf = (e: Entry) => Math.max(-MAX_DT_MIN, Math.min(MAX_DT_MIN, (T - e.refTime) / 60000));
 
@@ -582,8 +592,16 @@ export class VolumePlayer {
         // motion-compensated interpolation between consecutive scans
         const pid = `${A.key}|${B.key}`;
         if (pid !== this.pairId) {
-          this.pairAt = this.lastSingle && !this.instant ? now : 0;
+          // Ease the blend in only when arriving from something other than the pair just
+          // before (a lone projected scan, a morph, a jump). Handing over from (X, A) to
+          // (A, B) is already continuous: both show A unmoved at that instant. Ramping
+          // there too restarted the ramp at every scan: in playback an interval passes in
+          // a fraction of a second, so the weight never got past ~0.15 and the picture
+          // stayed on the stretched earlier scan, then snapped to the next one.
+          const handoff = this.pairB === A.key;
+          this.pairAt = this.lastSingle && !this.instant && !handoff ? now : 0;
           this.pairId = pid;
+          this.pairB = B.key;
         }
         const raw = (T - A.refTime) / (B.refTime - A.refTime);
         const ramp = this.pairAt ? Math.min(1, (now - this.pairAt) / 1000) : 1;
@@ -595,9 +613,11 @@ export class VolumePlayer {
         id = `p|${pid}|${fk}`;
         primary = w < 0.5 ? A : B;
         this.morph = null;
-        this.lastSingle = { e: w < 0.5 ? A : B, m: pairM, id: `${(w < 0.5 ? A : B).key}|m` };
+        // as single() names it: the pair's motion is A's forward field and B's backward one
+        this.lastSingle = w < 0.5 ? { e: A, m: pairM, id: `${A.key}|f` } : { e: B, m: pairM, id: `${B.key}|b` };
       } else {
         this.pairId = '';
+        this.pairB = '';
         const cfg = single((A ?? B)!);
         const trendOn = this.live && this.field === 'mix';
         if (this.instant) this.morph = null;

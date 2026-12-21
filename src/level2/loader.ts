@@ -1,7 +1,7 @@
 // Lists, downloads and decodes NEXRAD Level II volumes from the Unidata
 // mirror on AWS (CORS-enabled). Records are decompressed in parallel workers.
 
-import { assembleVolume, splitRecords, type RadialPack, type Volume } from './parse.ts';
+import { assembleVolume, type RadialPack, type Volume } from './parse.ts';
 
 const BUCKET = 'https://unidata-nexrad-level2.s3.amazonaws.com';
 
@@ -52,6 +52,8 @@ export class Level2Loader {
   private seq = 0;
   private pending = new Map<number, { resolve: (p: RadialPack) => void; reject: (e: Error) => void }>();
   private cache = new Map<string, Promise<Volume>>();
+  /** records in flight per worker */
+  private busy: number[] = [];
 
   private pool() {
     if (!this.workers.length) {
@@ -66,6 +68,7 @@ export class Level2Loader {
           else p.resolve(ev.data.pack);
         };
         this.workers.push(w);
+        this.busy.push(0);
       }
     }
     return this.workers;
@@ -90,47 +93,85 @@ export class Level2Loader {
     return p;
   }
 
+  /** Decode one record on the least busy worker. */
+  private decodeRecord(rec: ArrayBuffer): Promise<RadialPack> {
+    const workers = this.pool();
+    let w = 0;
+    for (let i = 1; i < workers.length; i++) if (this.busy[i] < this.busy[w]) w = i;
+    this.busy[w]++;
+    const id = ++this.seq;
+    return new Promise<RadialPack>((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+      workers[w].postMessage({ id, buf: rec }, [rec]);
+    }).finally(() => this.busy[w]--);
+  }
+
+  /**
+   * Download and decode. Records are bzip2 streams of ~100–200 kB each, so they go to
+   * the workers as soon as each one has fully arrived: decompression (~1 s of CPU per
+   * volume) overlaps the download instead of starting after it.
+   */
   private async fetchAndDecode(site: string, key: string, onProgress?: Progress): Promise<Volume> {
+    if (key.endsWith('.gz')) throw new Error('gzip-compressed (pre-2008) volumes are not supported');
     const res = await fetch(`${BUCKET}/${key}`);
     if (!res.ok || !res.body) throw new Error(`Level II download failed (${res.status})`);
     const total = +(res.headers.get('content-length') ?? 0);
     const reader = res.body.getReader();
-    const chunks: Uint8Array[] = [];
+    let buf = new Uint8Array(total || 1 << 24);
     let got = 0;
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      chunks.push(value);
-      got += value.length;
-      if (total) onProgress?.('download', got / total);
+    let pos = 24; // next record header (after the volume header)
+    let ended = false;
+    const jobs: Promise<RadialPack>[] = [];
+    let decoded = 0;
+    let downloaded = false;
+    const report = () => {
+      // decode progress counts only once the record count is known
+      if (downloaded) onProgress?.('decode', decoded / jobs.length);
+    };
+    const dispatch = () => {
+      while (!ended && pos + 4 <= got) {
+        const n = Math.abs(new DataView(buf.buffer, pos, 4).getInt32(0));
+        if (!n) {
+          ended = true;
+          break;
+        }
+        if (pos + 4 + n > got) break;
+        const rec = buf.slice(pos + 4, pos + 4 + n).buffer;
+        const job = this.decodeRecord(rec).then((p) => {
+          decoded++;
+          report();
+          return p;
+        });
+        job.catch(() => {}); // a failure is reported by Promise.all below, not as unhandled
+        jobs.push(job);
+        pos += 4 + n;
+      }
+    };
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (got + value.length > buf.length) {
+          let cap = buf.length * 2;
+          while (cap < got + value.length) cap *= 2;
+          const next = new Uint8Array(cap);
+          next.set(buf.subarray(0, got));
+          buf = next;
+        }
+        buf.set(value, got);
+        got += value.length;
+        if (total) onProgress?.('download', got / total);
+        dispatch();
+      }
+    } catch (e) {
+      // don't leave records decoding for a volume nobody will see
+      await Promise.allSettled(jobs);
+      throw e;
     }
-    const buf = new Uint8Array(got);
-    let o = 0;
-    for (const c of chunks) {
-      buf.set(c, o);
-      o += c.length;
-    }
-    if (key.endsWith('.gz')) throw new Error('gzip-compressed (pre-2008) volumes are not supported');
-    const records = splitRecords(buf);
-    const workers = this.pool();
-    let done = 0;
-    const packs = await Promise.all(
-      records.map(
-        (r, i) =>
-          new Promise<RadialPack>((resolve, reject) => {
-            const id = ++this.seq;
-            this.pending.set(id, {
-              resolve: (p) => {
-                onProgress?.('decode', ++done / records.length);
-                resolve(p);
-              },
-              reject,
-            });
-            const slice = buf.slice(r.start, r.end).buffer;
-            workers[i % workers.length].postMessage({ id, buf: slice }, [slice]);
-          }),
-      ),
-    );
+    dispatch();
+    downloaded = true;
+    report();
+    const packs = await Promise.all(jobs);
     return assembleVolume(site, packs);
   }
 }

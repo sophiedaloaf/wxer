@@ -185,7 +185,11 @@ export class Lightning {
       }
     }
     // happening now
-    const active = this.store.query(L - FRESH, L, c.bbox);
+    // (only those on screen: each update re-tiles the source and repaints the whole map,
+    // 30 times a second, and with a storm anywhere in the country that was all the time,
+    // zoomed into a city or not)
+    const view = this.viewBox();
+    const active = this.store.query(L - FRESH, L, c.bbox).filter((f) => !view || (f.lon >= view[0] && f.lon <= view[2] && f.lat >= view[1] && f.lat <= view[3]));
     if (now - this.lastFresh > 33 && (active.length || this.freshShown)) {
       this.lastFresh = now;
       this.freshShown = active.length > 0;
@@ -201,6 +205,18 @@ export class Lightning {
       this.onFlashes(active.map((f) => ({ lat: f.lat, lon: f.lon, I: this.envelope(f, L) })));
     }
     this.volume(L, active);
+  }
+
+  /** the view, widened by a quarter each way ([w, s, e, n]); null when it isn't a box (the globe) */
+  private viewBox(): [number, number, number, number] | null {
+    if (this.map.getZoom() < 4.5) return null;
+    try {
+      const b = this.map.getBounds();
+      const dx = (b.getEast() - b.getWest()) * 0.25, dy = (b.getNorth() - b.getSouth()) * 0.25;
+      return [b.getWest() - dx, b.getSouth() - dy, b.getEast() + dx, b.getNorth() + dy];
+    } catch {
+      return null;
+    }
   }
 
   /** Brightness of a flash at time t: return strokes decaying fast, plus a weak continuing current. */

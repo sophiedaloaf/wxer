@@ -14,7 +14,7 @@
 
 import type { CustomLayerInterface, CustomRenderMethodInput, Map as MlMap } from 'maplibre-gl';
 import * as maplibregl from 'maplibre-gl';
-import { GLSL_SEA, globeView, invert, mul } from './globe.ts';
+import { GLOBE_MODE_T, GLSL_SEA, globeView, invert, mul, setMorph } from './globe.ts';
 import { sunEcef } from '../sun.ts';
 
 export const NIGHT_LIGHTS_SOURCE = {
@@ -308,7 +308,7 @@ export class NightLayer implements CustomLayerInterface {
     const k = mc.meterInMercatorCoordinateUnits() * 1000;
     const model = [k, 0, 0, 0, 0, -k, 0, 0, 0, 0, k, 0, mc.x, mc.y, 0, 1];
     const gv = globeView(args);
-    const gmode = gv.t > 0.5 ? 1 : 0;
+    const gmode = gv.t > GLOBE_MODE_T ? 1 : 0;
     const inv = invert(mul(gv.flat, model));
     const invS = gmode ? invert(gv.sphere) : inv;
     if (!inv || !invS) return;
@@ -323,6 +323,7 @@ export class NightLayer implements CustomLayerInterface {
     g.uniformMatrix4fv(L('u_invS'), false, new Float32Array(invS));
     g.uniform1i(L('u_gmode'), gmode);
     g.uniform3f(L('u_geoK'), mc.x, mc.y, k);
+    setMorph(g, L, gv, !gmode);
     const s = sunEcef(this.time);
     g.uniform3f(L('u_sunE'), s[0], s[1], s[2]);
     g.uniform1f(L('u_gain'), this.gain);
