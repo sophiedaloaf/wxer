@@ -12,6 +12,7 @@
 // the two by the sun. Where the whole view is in daylight the lights layer is hidden
 // and the pass is a cheap multiply instead (no captures).
 
+import { flatUnproject } from './flatUnproject.ts';
 import type { CustomLayerInterface, CustomRenderMethodInput, Map as MlMap } from 'maplibre-gl';
 import * as maplibregl from 'maplibre-gl';
 import { GLOBE_MODE_T, GLSL_SEA, globeView, invert, mul, setMorph } from './globe.ts';
@@ -253,11 +254,14 @@ export class NightLayer implements CustomLayerInterface {
     let need = false;
     const cv = map.getCanvas();
     const W = cv.clientWidth, H = cv.clientHeight;
+    // on the flat ground, not the terrain: whether night is in view doesn't need the
+    // hills, and with terrain on each unproject ray-casts it (49 of them every two
+    // seconds were a visible hitch on phones in 3D)
     for (let j = 0; j <= 6 && !need; j++)
       for (let i = 0; i <= 6 && !need; i++) {
         let ll: maplibregl.LngLat;
         try {
-          ll = map.unproject([(i / 6) * W, (j / 6) * H]);
+          ll = flatUnproject(map, [(i / 6) * W, (j / 6) * H]);
         } catch {
           continue;
         }

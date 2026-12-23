@@ -15,6 +15,7 @@ export default defineConfig({
   worker: { format: 'es' },
   optimizeDeps: { exclude: ['maplibre-gl'] },
   build: { target: 'es2022', chunkSizeWarningLimit: 1500 },
-  server: { proxy: adsb },
-  preview: { proxy: adsb },
+  // hosts besides localhost the dev and preview servers answer to
+  server: { proxy: adsb, allowedHosts: ['radar.thelts.net'] },
+  preview: { proxy: adsb, allowedHosts: ['radar.thelts.net'] },
 });

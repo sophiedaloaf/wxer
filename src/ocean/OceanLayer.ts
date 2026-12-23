@@ -25,6 +25,7 @@ import * as maplibregl from 'maplibre-gl';
 import { sunPosition } from '../level2/prep.ts';
 import { GLSL_SUN, sunEcef } from '../sun.ts';
 import { GLOBE_MODE_T, GLSL_SEA as SEA, globeView, setMorph } from '../render/globe.ts';
+import { flatUnproject } from '../render/flatUnproject.ts';
 import { BLOCK, MarineStore, spacingFor, type SeaGrid } from './marine.ts';
 
 /** water kinds that are not open sea (no swell, a fetch-limited chop) */
@@ -846,7 +847,8 @@ export class OceanLayer implements CustomLayerInterface {
           continue;
         }
         if (!n) continue;
-        const ll = map.unproject(p);
+        // (on the flat ground: a coarse sea block doesn't need the terrain ray-cast)
+        const ll = flatUnproject(map, p);
         const bx = Math.floor(ll.lng / span), by = Math.floor(ll.lat / span);
         // at most 3×3 blocks around the centre (a tilted view runs out to the horizon,
         // where waves are far below a pixel anyway)

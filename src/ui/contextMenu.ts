@@ -99,11 +99,16 @@ export function showMenu(x: number, y: number, entries: MenuEntry[]): MenuHandle
   }
 
   document.body.append(el);
-  // keep it on screen
-  const r = el.getBoundingClientRect();
-  const vw = window.innerWidth, vh = window.innerHeight;
-  el.style.left = `${Math.max(8, Math.min(x, vw - r.width - 8))}px`;
-  el.style.top = `${Math.max(8, y + r.height > vh - 8 ? y - r.height : y)}px`;
+  // keep it on screen, also once rows that fill in later have made it bigger
+  const place = () => {
+    const r = el.getBoundingClientRect();
+    const vw = window.innerWidth, vh = window.innerHeight;
+    el.style.left = `${Math.max(8, Math.min(x, vw - r.width - 8))}px`;
+    el.style.top = `${Math.max(8, Math.min(y + r.height > vh - 8 ? y - r.height : y, vh - r.height - 8))}px`;
+  };
+  place();
+  const ro = new ResizeObserver(place);
+  ro.observe(el);
 
   const away = (e: Event) => {
     if (!el.contains(e.target as Node)) handle.close();
@@ -128,6 +133,7 @@ export function showMenu(x: number, y: number, entries: MenuEntry[]): MenuHandle
       if (!open) return;
       open = false;
       clearTimeout(t);
+      ro.disconnect();
       window.removeEventListener('pointerdown', away, true);
       window.removeEventListener('wheel', away, true);
       window.removeEventListener('keydown', key);

@@ -271,6 +271,14 @@ const map = new maplibregl.Map({
   canvasContextAttributes: { antialias: false },
 });
 map.addControl(new maplibregl.AttributionControl({ compact: true }), 'bottom-right');
+// on a phone the credits start folded to their (i): opened, they cover a strip of map
+if (matchMedia('(max-width: 640px), (pointer: coarse) and (max-height: 500px)').matches) {
+  map.once('load', () => {
+    const a = document.querySelector('.maplibregl-ctrl-attrib');
+    a?.classList.remove('maplibregl-compact-show');
+    a?.removeAttribute('open');
+  });
+}
 for (const b of document.querySelectorAll<HTMLElement>('#basemap-seg button')) b.classList.toggle('active', b.dataset.v === state.basemap);
 
 // Rotate/tilt are always available (right-drag, ctrl-drag, two-finger drag);
@@ -885,19 +893,46 @@ $('source-seg').addEventListener('click', (e) => {
 const TOGGLES: { key: keyof typeof state.toggles; label: string; meta?: () => string; siteOnly?: boolean }[] = [
   { key: 'alerts', label: 'NWS warnings', meta: () => (alertCount ? `${alertCount} active` : '') },
   { key: 'outlook', label: 'SPC outlooks', meta: () => (state.toggles.outlook ? outlookHeadline() : 'severe storms · fire weather') },
-  { key: 'lightning', label: 'Lightning', meta: () => (lightningCount ? `${lightningCount} / 5 min · GOES` : 'GOES') },
-  { key: 'daynight', label: 'Day & night', meta: () => (state.basemap === 'satellite' ? 'real sun · NASA night lights' : 'satellite map') },
   { key: 'clouds', label: 'Satellite clouds (3D)', meta: () => (clouds.radar ? 'hidden under radar · ' : '') + (clouds.data.status ? `${clouds.data.status} · ${clouds.data.source || 'GOES'}` : 'GOES + GFS') },
   { key: 'buildings', label: '3D buildings', meta: () => `zoom 14+ · OpenStreetMap · ${MAPTILER_KEY ? 'MapTiler' : 'OpenFreeMap'}` },
   { key: 'ocean', label: 'Ocean waves', meta: () => (oceanSummary ? `${oceanSummary} · Open-Meteo` : 'Open-Meteo') },
-  { key: 'flights', label: 'Live flights (3D)', meta: () => (state.toggles.flights && traffic.flights.status ? `${traffic.flights.status} · ADS-B` : 'ADS-B · adsb.fi') },
-  { key: 'trains', label: 'Amtrak trains (3D)', meta: () => (state.toggles.trains && traffic.amtrak.status ? `${traffic.amtrak.status} · Amtraker` : 'Amtraker · NTAD routes') },
-  { key: 'sites', label: 'Radar sites' },
   { key: 'sweep', label: 'Live radar sweep', siteOnly: true },
   { key: 'underlay', label: 'National mosaic underlay', siteOnly: true },
   { key: 'rings', label: 'Range rings', siteOnly: true },
 ];
+// the layers with a button of their own in the right-hand column, not a row in the
+// layers panel; the tooltip carries what the row's note did
+const QUICK: { key: keyof typeof state.toggles; label: string; meta?: () => string }[] = [
+  { key: 'sites', label: 'Radar sites' },
+  { key: 'lightning', label: 'Lightning', meta: () => (lightningCount ? `${lightningCount} / 5 min · GOES` : 'GOES') },
+  { key: 'daynight', label: 'Day & night', meta: () => (state.basemap === 'satellite' ? 'real sun · NASA night lights' : 'satellite map') },
+  { key: 'flights', label: 'Live flights (3D)', meta: () => (state.toggles.flights && traffic.flights.status ? `${traffic.flights.status} · ADS-B` : 'ADS-B · adsb.fi') },
+  { key: 'trains', label: 'Amtrak trains (3D)', meta: () => (state.toggles.trains && traffic.amtrak.status ? `${traffic.amtrak.status} · Amtraker` : 'Amtraker · NTAD routes') },
+];
+function renderQuick() {
+  for (const t of QUICK) {
+    const b = document.querySelector<HTMLElement>(`#layer-tools [data-k="${t.key}"]`);
+    if (!b) continue;
+    const on = state.toggles[t.key];
+    b.classList.toggle('lit', on);
+    b.setAttribute('aria-pressed', String(on));
+    const meta = t.meta?.();
+    b.title = `${t.label}: ${on ? 'on' : 'off'}${meta ? ` · ${meta}` : ''}`;
+  }
+}
+$('layer-tools').addEventListener('click', (e) => {
+  const b = (e.target as HTMLElement).closest<HTMLElement>('[data-k]');
+  if (!b) return;
+  const k = b.dataset.k as keyof typeof state.toggles;
+  state.toggles[k] = !state.toggles[k];
+  renderToggles();
+  applyToggles();
+  saveSettings();
+  const t = QUICK.find((q) => q.key === k);
+  if (t) toast(`${t.label.replace(' (3D)', '')} ${state.toggles[k] ? 'on' : 'off'}`);
+});
 function renderToggles() {
+  renderQuick();
   const list = TOGGLES.filter((t) => !t.siteOnly || state.mode === 'site');
   const el = $('toggles');
   // the same rows: update them in place (so a switch slides over, rather than the row
@@ -1107,6 +1142,8 @@ async function setBasemap(name: string) {
 
 const searchInput = $<HTMLInputElement>('site-search');
 const searchResults = $('search-results');
+// (on a phone the box is folded to its icon: a tap anywhere on it opens it)
+searchInput.parentElement!.addEventListener('click', () => searchInput.focus());
 let searchSel = 0;
 function runSearch() {
   const q = searchInput.value.trim().toLowerCase();
@@ -1658,6 +1695,20 @@ archiveInput.addEventListener('change', () => {
   });
   loadTimeline();
 });
+// phones: the player's options (history, speed, archive) behind a button
+$('btn-opts').addEventListener('click', (e) => {
+  e.stopPropagation();
+  const zone = $('timeline');
+  const open = zone.classList.toggle('opts-open');
+  $('btn-opts').setAttribute('aria-expanded', String(open));
+});
+document.addEventListener('pointerdown', (e) => {
+  const zone = $('timeline');
+  if (zone.classList.contains('opts-open') && !zone.contains(e.target as Node)) {
+    zone.classList.remove('opts-open');
+    $('btn-opts').setAttribute('aria-expanded', 'false');
+  }
+});
 $('btn-live').addEventListener('click', () => {
   if (state.archiveEnd === null) {
     showIndex(state.obs.length - 1);
@@ -2080,13 +2131,74 @@ let rightDown: { x: number; y: number } | null = null;
 map.getCanvasContainer().addEventListener('mousedown', (e) => {
   if (e.button === 2) rightDown = { x: e.clientX, y: e.clientY };
 });
+// (a long press on a phone opens it too: some fire contextmenu for one, some don't, so
+// whichever comes first opens it and the other is ignored)
+let menuAt = 0;
 map.on('contextmenu', (e) => {
   const o = e.originalEvent as MouseEvent;
   o.preventDefault();
   if (rightDown && Math.hypot(o.clientX - rightDown.x, o.clientY - rightDown.y) > 5) return;
   rightDown = null;
+  if (performance.now() - menuAt < 800) return;
+  menuAt = performance.now();
   openMapMenu(o.clientX, o.clientY, e.lngLat, e.point);
 });
+{
+  const el = map.getCanvasContainer();
+  let press: { x: number; y: number; timer: number } | null = null;
+  let touchAt = 0;
+  const cancel = () => {
+    if (press) clearTimeout(press.timer);
+    press = null;
+  };
+  el.addEventListener(
+    'touchstart',
+    (e) => {
+      cancel();
+      touchAt = performance.now();
+      if (e.touches.length !== 1) return;
+      const t = e.touches[0];
+      press = {
+        x: t.clientX,
+        y: t.clientY,
+        timer: window.setTimeout(() => {
+          if (!press || performance.now() - menuAt < 800) return;
+          const r = el.getBoundingClientRect();
+          const pt = new maplibregl.Point(press.x - r.left, press.y - r.top);
+          menuAt = performance.now();
+          openMapMenu(press.x, press.y, map.unproject(pt), pt);
+          press = null;
+        }, 550),
+      };
+    },
+    { passive: true },
+  );
+  el.addEventListener(
+    'touchmove',
+    (e) => {
+      const t = e.touches[0];
+      if (press && (e.touches.length !== 1 || Math.hypot(t.clientX - press.x, t.clientY - press.y) > 10)) cancel();
+    },
+    { passive: true },
+  );
+  // the menu opens under the finger: lifting it must not tap the item now there
+  el.addEventListener('touchend', (e) => {
+    cancel();
+    if (menuAt > touchAt && e.cancelable) e.preventDefault();
+  });
+  document.addEventListener(
+    'click',
+    (e) => {
+      // (a fresh touch moves touchAt past menuAt, so real taps on the menu go through)
+      if (menuAt > touchAt && performance.now() - menuAt < 1200 && (e.target as HTMLElement).closest?.('.ctx-menu')) {
+        e.stopPropagation();
+        e.preventDefault();
+      }
+    },
+    true,
+  );
+  el.addEventListener('touchcancel', cancel);
+}
 map.on('movestart', () => closeMenu());
 
 // ---------------------------------------------------------------------------
@@ -2653,11 +2765,15 @@ map.on('moveend', updateStats);
 // height (so ridges visibly block the beam), everything else is draped.
 
 const DEM_TILES = 'https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png';
-const demSource = (): maplibregl.RasterDEMSourceSpecification => ({
+// The terrain mesh reads its heights from 256 px tiles declared as 512: MapLibre then
+// loads them a zoom level coarser, a quarter of the tiles, and every pass over the
+// terrain (one per draped run of layers, plus its depth passes) draws a quarter of the
+// meshes. The relief the eye reads comes from the hillshade, which keeps full detail.
+const demSource = (tileSize = 256): maplibregl.RasterDEMSourceSpecification => ({
   type: 'raster-dem',
   tiles: [DEM_TILES],
   encoding: 'terrarium',
-  tileSize: 256,
+  tileSize,
   maxzoom: 14,
   attribution: 'Terrain: Mapzen / AWS Open Data',
 });
@@ -2665,7 +2781,7 @@ const demSource = (): maplibregl.RasterDEMSourceSpecification => ({
 function apply3D(animate: boolean) {
   const on = state.terrain3d;
   if (on) {
-    if (!map.getSource('dem')) map.addSource('dem', demSource());
+    if (!map.getSource('dem')) map.addSource('dem', demSource(512));
     if (!map.getSource('dem-shade')) map.addSource('dem-shade', demSource());
     if (!map.getLayer('hillshade')) {
       const firstLine = map.getStyle().layers.find((l) => l.type === 'line' || l.type === 'symbol' || l.id === 'labels')?.id;
@@ -2688,6 +2804,7 @@ function apply3D(animate: boolean) {
       restackRadar();
     }
     map.setTerrain({ source: 'dem', exaggeration: state.exag });
+    groupDraped();
     applySky();
     if (animate && map.getPitch() < 20) map.easeTo({ pitch: 60, bearing: map.getBearing() || -15, duration: 1400 });
   } else {
@@ -2703,6 +2820,83 @@ function apply3D(animate: boolean) {
   $<HTMLInputElement>('t3d').checked = on;
   for (const el of document.querySelectorAll('.t3d-only')) el.classList.toggle('hidden', !on);
 }
+
+/**
+ * With terrain on, MapLibre drapes fills, lines and rasters over it through textures:
+ * one set of textures, and one full draw of the terrain, for every run of such layers
+ * unbroken by a label, dot or custom layer. Our overlays (borders, warnings, outlooks,
+ * rails, cross-section, rings, motion vectors) were spread across four runs between
+ * the labels and dots, so the terrain was drawn six times a frame. Gathering them, in
+ * their order, just under the first label makes them one run: three draws (the ground,
+ * the sea's water key, the overlays). The labels and dots then sit over the overlay
+ * lines, as they should.
+ */
+let grouping = false;
+function groupDraped() {
+  if (grouping || !map.style?._loaded) return;
+  grouping = true;
+  try {
+    const st = map.style as unknown as { _layers: Record<string, { type: string }> };
+    const order = map.getLayersOrder();
+    const draped = (id: string) => ['fill', 'line', 'background', 'raster', 'hillshade', 'color-relief'].includes(st._layers[id]?.type);
+    const first = order.findIndex((id) => st._layers[id]?.type === 'symbol');
+    if (first < 0) return;
+    for (const id of order.slice(first + 1)) if (draped(id)) map.moveLayer(id, order[first]);
+  } finally {
+    grouping = false;
+  }
+}
+/**
+ * MapLibre works out every visible source's tiles each frame (with terrain on, a costly
+ * walk that tests each tile against the ground's heights), whether or not the source
+ * holds anything. Several of ours are usually empty: the cross-section, motion
+ * vectors, lightning away from storms, traffic and rails while those are off. While a
+ * GeoJSON source is empty its layers are put out of zoom range, which takes the source
+ * out of that work; the range comes back with the first feature. (Not visibility: the
+ * layer toggles own that.)
+ */
+const parkedZoom = new Map<string, number>();
+function parkEmptySources() {
+  const st = map.style as unknown as { _layers: Record<string, { source?: string; minzoom?: number }>; _loaded?: boolean } | undefined;
+  if (!st?._loaded) return;
+  const empty = new Map<string, boolean>();
+  const isEmpty = (sid: string) => {
+    if (!empty.has(sid)) {
+      // (internal: the data as last set, kept as { geojson } in MapLibre 6)
+      type Fc = { type?: string; features?: unknown[] };
+      const d = map.getSource(sid) as unknown as { type?: string; _data?: Fc & { geojson?: Fc } } | undefined;
+      const data = d?.type === 'geojson' ? (d._data?.geojson ?? d._data) : undefined;
+      empty.set(sid, !!data && data.type === 'FeatureCollection' && Array.isArray(data.features) && data.features.length === 0);
+    }
+    return empty.get(sid)!;
+  };
+  for (const id of map.getLayersOrder()) {
+    const l = st._layers[id];
+    if (!l?.source) continue;
+    const park = isEmpty(l.source);
+    if (park && !parkedZoom.has(id)) {
+      parkedZoom.set(id, l.minzoom ?? 0);
+      map.setLayerZoomRange(id, 24, 24);
+    } else if (!park && parkedZoom.has(id)) {
+      const z = parkedZoom.get(id)!;
+      parkedZoom.delete(id);
+      map.setLayerZoomRange(id, z, 24);
+    }
+  }
+}
+map.on('sourcedata', (e) => {
+  if ((e as { sourceDataType?: string }).sourceDataType === 'content' || (e as { dataType?: string }).dataType === 'source') parkEmptySources();
+});
+
+let groupTimer = 0;
+map.on('styledata', () => {
+  if (grouping) return;
+  clearTimeout(groupTimer);
+  groupTimer = window.setTimeout(() => {
+    groupDraped();
+    parkEmptySources();
+  }, 0);
+});
 
 /**
  * The radar back over the ground layers (imagery, hillshade, night, sea) after they're

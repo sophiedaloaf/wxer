@@ -201,14 +201,6 @@ svg .fill {
 .tb-right {
   justify-content: flex-end;
 }
-.logo {
-  width: 40px;
-  height: 40px;
-  display: grid;
-  place-items: center;
-  color: #fff;
-  margin-right: 10px;
-}
 /* related things share one pill */
 .tabs,
 .chip-row {
@@ -877,6 +869,27 @@ button.link:hover {
 .tools .btn.sq.on {
   background: var(--white);
   color: #111;
+}
+
+/* quick layer switches: dim when off, lit when on (softer than a mode button's white) */
+.layer-tools .btn.sq {
+  color: var(--muted);
+  opacity: 0.7;
+  transition: background 0.15s, color 0.15s, opacity 0.15s;
+}
+.layer-tools .btn.sq:hover {
+  opacity: 1;
+}
+.layer-tools .btn.sq.lit {
+  color: #fff;
+  opacity: 1;
+  background: rgba(255, 255, 255, 0.13);
+}
+.layer-tools .btn.sq.lit:hover {
+  background: rgba(255, 255, 255, 0.18);
+}
+.layer-tools svg .fill {
+  fill: currentColor;
 }
 
 /* ---------- legend, inspector, stats ---------- */
@@ -2532,4 +2545,463 @@ html.gfx-ultra {
 html.gfx-ultra .titlebar {
   background: rgb(18, 19, 22);
   box-shadow: inset 0 -1px 0 rgb(34, 35, 38), 0 6px 18px rgba(0, 0, 0, 0.18);
+}
+
+/* ================= phones =================
+   Everything below is for phones only: desktop and tablet layouts are untouched.
+   Portrait (≤ 640 px wide): a top bar of icons with the product chip on a row of its
+   own, the legend as a strip under it, the panels' buttons as a tab bar along the
+   bottom with the panels opening as a sheet above it, and a full-width player.
+   Landscape phones (short, touch): the desktop layout, tightened. */
+.opts-btn {
+  display: none;
+}
+:root {
+  --sa-t: env(safe-area-inset-top, 0px);
+  --sa-b: env(safe-area-inset-bottom, 0px);
+  --sa-l: env(safe-area-inset-left, 0px);
+  --sa-r: env(safe-area-inset-right, 0px);
+}
+
+@media (max-width: 640px) {
+  :root {
+    --m-gap: 10px;
+    --m-tab-h: 52px;
+    /* the bottom of the player row: above the tab bar */
+    --m-player-b: calc(var(--m-gap) + var(--sa-b) + var(--m-tab-h) + 8px);
+  }
+
+  /* ---- top bar: [National | Site] ............ [search][share] ---- */
+  .topbar {
+    top: calc(var(--m-gap) + var(--sa-t) + var(--tbar-off));
+    left: calc(var(--m-gap) + var(--sa-l));
+    right: calc(var(--m-gap) + var(--sa-r));
+    grid-template-columns: auto 1fr;
+    row-gap: 8px;
+  }
+  .tb-left {
+    gap: 6px;
+  }
+  .tabs button {
+    height: 32px;
+    padding: 0 12px;
+    font-size: 13px;
+    white-space: nowrap;
+  }
+  .tb-right {
+    gap: 6px;
+  }
+  /* search: a round button; tapping it opens it across the whole bar */
+  .search {
+    width: 40px;
+    padding: 0 12px;
+    overflow: hidden;
+    transition: none;
+  }
+  .search input {
+    min-width: 0;
+  }
+  .search:focus-within {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    width: auto;
+    z-index: 3;
+    overflow: visible;
+    background: var(--glass-solid);
+  }
+  .search-results {
+    left: 0;
+    width: auto;
+    max-height: 50vh;
+  }
+  .topbar:has(.search:focus-within) .tb-center {
+    visibility: hidden;
+  }
+  #btn-share {
+    width: 40px;
+    height: 40px;
+    padding: 0;
+    justify-content: center;
+    font-size: 0;
+    gap: 0;
+  }
+  /* the product chip: always shown, on a row of its own */
+  .tb-center {
+    display: flex !important;
+    grid-column: 1 / -1;
+    grid-row: 2;
+    gap: 4px;
+    min-width: 0;
+  }
+  .chip-row {
+    max-width: 100%;
+  }
+  .chip {
+    max-width: calc(100vw - 2 * var(--m-gap) - 90px);
+    min-width: 0;
+    gap: 8px;
+  }
+  .subtitle {
+    font-size: 11px;
+    max-width: calc(100vw - 2 * var(--m-gap));
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* ---- legend and outlook card: a strip under the chip ---- */
+  .right-stack {
+    top: calc(var(--m-gap) + var(--sa-t) + var(--tbar-off) + 40px + 8px + 40px + 22px);
+    left: calc(var(--m-gap) + var(--sa-l));
+    right: calc(var(--m-gap) + var(--sa-r));
+    width: auto;
+    gap: 6px;
+  }
+  .legend {
+    padding: 6px 10px 2px;
+    border-radius: 12px;
+  }
+  .legend-title {
+    font-size: 10px;
+    margin-bottom: 4px;
+  }
+  .legend-ticks {
+    height: 14px;
+    font-size: 9px;
+  }
+  .legend img {
+    height: 12px;
+  }
+  .legend-cats {
+    grid-template-columns: 1fr 1fr 1fr 1fr;
+    font-size: 10px;
+  }
+  .outlook-card {
+    max-width: none;
+  }
+
+  /* ---- map tools: a short column on the right (pinch zooms; no cursor to read under) ---- */
+  .tools {
+    display: flex !important;
+    right: calc(var(--m-gap) + var(--sa-r));
+    top: auto;
+    bottom: calc(var(--m-player-b) + 48px + 8px);
+    transform: none;
+    gap: 6px;
+  }
+  .tools .tool-group:first-child,
+  #tool-probe {
+    display: none;
+  }
+  .tool-group .btn.sq {
+    width: 36px;
+    height: 34px;
+  }
+
+  /* ---- panels: a tab bar along the bottom ---- */
+  .rail {
+    top: auto;
+    bottom: calc(var(--m-gap) + var(--sa-b));
+    left: calc(var(--m-gap) + var(--sa-l));
+    right: calc(var(--m-gap) + var(--sa-r));
+    height: var(--m-tab-h);
+    flex-direction: row;
+    justify-content: space-around;
+    align-items: center;
+    padding: 0 8px;
+    border-radius: 26px;
+  }
+  .rail button {
+    width: 44px;
+    height: 40px;
+    border-radius: 20px;
+  }
+  .rail button svg {
+    width: 20px;
+    height: 20px;
+  }
+  .rail-sep {
+    width: 1px;
+    height: 22px;
+    margin: 0 2px;
+  }
+  .rail .count {
+    top: -3px;
+    right: -2px;
+  }
+  /* the open panel: a sheet over the player, above the tab bar */
+  .flyout {
+    top: auto;
+    bottom: calc(var(--m-gap) + var(--sa-b) + var(--m-tab-h) + 8px);
+    left: calc(var(--m-gap) + var(--sa-l));
+    right: calc(var(--m-gap) + var(--sa-r));
+    width: auto;
+    max-height: min(62vh, calc(100% - 200px));
+    padding: 0;
+    margin: 0;
+    overscroll-behavior: contain;
+  }
+  .flyout.closed > .pane > * {
+    transform: translateY(10px);
+  }
+  .flyout .node {
+    margin: 0;
+  }
+  body:has(.flyout:not(.closed)) .player-zone {
+    opacity: 0;
+    pointer-events: none;
+  }
+  body:has(.flyout:not(.closed)) .player-zone > * {
+    pointer-events: none;
+  }
+  body:has(.flyout:not(.closed)) .tools {
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  /* ---- player: full width over the tab bar; the time on one line ---- */
+  .player-zone {
+    bottom: var(--m-player-b);
+    left: calc(var(--m-gap) + var(--sa-l));
+    right: calc(var(--m-gap) + var(--sa-r));
+    transform: none;
+    gap: 6px;
+  }
+  body.no-product .player-zone {
+    transform: translateY(16px);
+  }
+  .player-head {
+    flex-direction: row;
+    padding: 5px 12px;
+    border-radius: 12px;
+  }
+  #tl-clock {
+    font-size: 16px;
+  }
+  #tl-date {
+    font-size: 11px;
+  }
+  .tl-sub {
+    display: none;
+  }
+  .player-row {
+    align-self: stretch;
+  }
+  .player {
+    width: 100%;
+    height: 48px;
+  }
+  .pbtn.extra {
+    display: none;
+  }
+  .opts-btn {
+    display: grid;
+  }
+  .live {
+    padding: 0 10px;
+  }
+  /* the options: above the player, opened by its ⋯ button */
+  .player-opts,
+  .player-zone:hover .player-opts,
+  .player-zone:focus-within .player-opts,
+  .player-zone.archive .player-opts {
+    left: auto;
+    right: 0;
+    top: auto;
+    bottom: calc(100% + 8px);
+    opacity: 0;
+    pointer-events: none;
+    transform: translateY(8px);
+    transform-origin: right bottom;
+    transition: opacity 0.18s, transform 0.25s cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+  .player-zone.opts-open .player-opts {
+    opacity: 1;
+    pointer-events: auto;
+    transform: none;
+  }
+  .player-zone:hover .player-head,
+  .player-zone:focus-within .player-head,
+  .player-zone.archive .player-head {
+    opacity: 1;
+  }
+  .player-zone.opts-open .player-head {
+    opacity: 0;
+  }
+
+  /* ---- odds and ends ---- */
+  .stats,
+  .status-chip,
+  .column.right {
+    display: none !important;
+  }
+  /* map credits: the small (i) above the tab bar, opening to a short line */
+  .attrib,
+  .maplibregl-ctrl-bottom-right {
+    bottom: calc(var(--sa-b) + var(--m-tab-h) + var(--m-gap) + 2px);
+  }
+  .maplibregl-ctrl-bottom-right {
+    right: var(--sa-r);
+    z-index: 5;
+  }
+  .maplibregl-ctrl-attrib.maplibregl-compact {
+    font-size: 9.5px;
+    max-width: calc(100vw - 2 * var(--m-gap) - 20px);
+  }
+  .maplibregl-ctrl-attrib.maplibregl-compact:not(.maplibregl-compact-show) .maplibregl-ctrl-attrib-inner {
+    display: none;
+  }
+  body:not(.no-product) .maplibregl-ctrl-bottom-right {
+    bottom: calc(var(--m-player-b) + 48px + 46px);
+    left: calc(var(--m-gap) + var(--sa-l));
+    right: auto;
+  }
+  .toast {
+    top: auto;
+    bottom: calc(var(--m-player-b) + 110px);
+    max-width: calc(100vw - 40px);
+    white-space: normal;
+    text-align: center;
+  }
+  .xsec {
+    left: var(--m-gap);
+    right: var(--m-gap);
+    width: auto;
+    transform: none;
+  }
+}
+
+/* landscape phones: little height; the desktop layout, tightened */
+@media (pointer: coarse) and (max-height: 500px) and (min-width: 641px) {
+  .topbar {
+    top: calc(8px + var(--sa-t) + var(--tbar-off));
+    left: calc(12px + var(--sa-l));
+    right: calc(12px + var(--sa-r));
+  }
+  .tb-center {
+    display: flex !important;
+  }
+  .tabs button {
+    height: 30px;
+    padding: 0 12px;
+    white-space: nowrap;
+  }
+  .search {
+    width: 40px;
+    overflow: hidden;
+  }
+  .search:focus-within {
+    width: 240px;
+    overflow: visible;
+    background: var(--glass-solid);
+  }
+  .search kbd {
+    display: none;
+  }
+  #btn-share {
+    width: 40px;
+    padding: 0;
+    justify-content: center;
+    font-size: 0;
+    gap: 0;
+  }
+  .subtitle {
+    display: none;
+  }
+  .rail {
+    top: calc(58px + var(--sa-t) + var(--tbar-off));
+    left: calc(12px + var(--sa-l));
+    gap: 2px;
+    padding: 4px;
+  }
+  .rail button {
+    width: 34px;
+    height: 34px;
+  }
+  .flyout {
+    top: calc(58px + var(--sa-t) + var(--tbar-off));
+    left: calc(64px + var(--sa-l));
+    width: 340px;
+    max-height: calc(100% - 58px - var(--sa-t) - 12px);
+  }
+  body:has(.flyout:not(.closed)) .player-zone,
+  body:has(.flyout:not(.closed)) .tools {
+    opacity: 0;
+    pointer-events: none;
+  }
+  body:has(.flyout:not(.closed)) .player-zone > * {
+    pointer-events: none;
+  }
+  .right-stack {
+    top: calc(58px + var(--sa-t) + var(--tbar-off));
+    right: calc(12px + var(--sa-r));
+    width: 220px;
+  }
+  .legend {
+    padding: 6px 10px 2px;
+  }
+  /* a row under the legend (and under the outlook card while it shows) */
+  .tools {
+    display: flex !important;
+    right: calc(12px + var(--sa-r));
+    top: calc(58px + var(--sa-t) + var(--tbar-off) + 84px);
+    bottom: auto;
+    transform: none;
+    flex-direction: row;
+    gap: 6px;
+  }
+  body:has(#outlook-card:not(.hidden)) .tools {
+    top: calc(58px + var(--sa-t) + var(--tbar-off) + 84px + 140px);
+  }
+  .tool-group .btn.sq {
+    width: 34px;
+    height: 34px;
+  }
+  .tools .tool-group:first-child,
+  #tool-probe {
+    display: none;
+  }
+  .tool-group {
+    flex-direction: row;
+  }
+  .player-zone {
+    bottom: calc(8px + var(--sa-b));
+    gap: 4px;
+  }
+  .player-head {
+    flex-direction: row;
+    padding: 4px 12px;
+  }
+  #tl-clock {
+    font-size: 15px;
+  }
+  .tl-sub {
+    display: none;
+  }
+  .player {
+    height: 44px;
+    width: min(460px, calc(100vw - 340px));
+  }
+  .stats,
+  .status-chip {
+    display: none !important;
+  }
+  .attrib,
+  .maplibregl-ctrl-bottom-right {
+    right: auto;
+    left: calc(12px + var(--sa-l));
+    bottom: calc(8px + var(--sa-b));
+  }
+}
+
+/* touch: bigger targets in the context menu */
+@media (pointer: coarse) {
+  /* no keyboard to press them on */
+  .prod-res kbd {
+    display: none;
+  }
+  .ctx-item {
+    padding: 10px 12px;
+  }
 }
