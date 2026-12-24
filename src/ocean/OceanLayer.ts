@@ -474,9 +474,14 @@ void main() {
   col = aces(col * u_grade.x);
   float lum = dot(col, vec3(0.2126, 0.7152, 0.0722));
   col = mix(vec3(lum), col, u_grade.y);
-  col = mix(col, vec3(1.0), u_grade.z * (1.0 - col));
+  col = mix(col, vec3(0.96, 1.0, 1.02), u_grade.z * (1.0 - col));
   float refl = clamp(1.0 - exp(-6.0 * reflLum * u_grade.x), 0.0, 1.0) * (1.0 - clamp(foam, 0.0, 1.0));
   frag = vec4(col, refl);
+#ifdef SURFACE
+  // for the ray tracer: the waves' normal, their roughness, and how much of the pixel is
+  // open water (foam doesn't mirror)
+  frag = vec4(N.xy, a2, waterMask(texture(u_screen, v_uv).rgb, B).x * (1.0 - clamp(foam, 0.0, 1.0)));
+#endif
 }`;
 
 // Full-resolution composite: the upsampled shading over the key colour, plus the short
@@ -550,17 +555,19 @@ void main() {
   frag = vec4(mix(B, clamp(col, 0.0, 1.0), m), 1.0);
 }`;
 
-export type OceanBasemap = 'dark' | 'light' | 'satellite';
+export type OceanBasemap = 'dark' | 'gray' | 'light' | 'satellite';
 
 /** Below this (view) zoom no wave is drawn: the sea is colour and roughness patterns. */
 const STILL_ZOOM = 9.5;
 
 // One natural sea, graded to each basemap: exposure, saturation, lift toward white.
 // Satellite shows it as is (over the imagery's own water colour); the dark map gets a
-// darker, quieter sea that sits in its theme; the light map a pale one.
+// darker, quieter sea that sits in its theme; the gray map an almost colourless one, the
+// light map a pale one.
 const PALETTES: Record<OceanBasemap, { grade: [number, number, number]; useBase: number; sky: number; sun: number }> = {
   dark: { grade: [0.6, 0.55, 0], useBase: 0, sky: 0.5, sun: 1.6 },
-  light: { grade: [1.8, 0.5, 0.62], useBase: 0, sky: 1, sun: 1.2 },
+  gray: { grade: [0.95, 0.22, 0.2], useBase: 0, sky: 0.7, sun: 1.4 },
+  light: { grade: [1.8, 0.5, 0.8], useBase: 0, sky: 1, sun: 1.2 },
   satellite: { grade: [1.1, 1, 0], useBase: 0.55, sky: 0.75, sun: 2.4 },
 };
 
@@ -659,6 +666,33 @@ export class OceanLayer implements CustomLayerInterface {
   realSun = false;
   /** adapt the scale to the frame rate */
   adaptive = true;
+  /** export (src/export): the waves' own clock, seconds. null = real time */
+  clock: number | null = null;
+  /**
+   * Export: also draw the water's surface (normal x, y · mean-square slope · coverage), for
+   * the ray tracer (render/CloudTracer.ts) to bounce light off. Needs float render targets.
+   */
+  set mirror(v: boolean) {
+    this.mirrored = v;
+    this.shadeKey = '';
+    if (!v && this.gl && this.texSurf) {
+      this.gl.deleteTexture(this.texSurf);
+      this.gl.deleteFramebuffer(this.surfFbo!);
+      this.texSurf = this.surfFbo = undefined;
+    }
+  }
+  get mirror(): boolean {
+    return this.mirrored;
+  }
+  /** that surface, as last drawn (undefined: no sea on the map) */
+  get surface(): WebGLTexture | undefined {
+    return this.visible && this.mirrored ? this.texSurf : undefined;
+  }
+  private mirrored = false;
+  private surfProg?: WebGLProgram;
+  private texSurf?: WebGLTexture;
+  private surfFbo?: WebGLFramebuffer;
+  private surfSize = '';
   /** animation frame-rate cap while waves are visible */
   fps = 30;
   readonly marine = new MarineStore();
@@ -784,7 +818,11 @@ export class OceanLayer implements CustomLayerInterface {
     this.map?.off('sourcedata', this.onTile);
     clearTimeout(this.tick);
     clearTimeout(this.blocksTimer);
-    for (const p of [this.shadeProg, this.compProg]) if (p) g.deleteProgram(p);
+    for (const p of [this.shadeProg, this.compProg, this.surfProg]) if (p) g.deleteProgram(p);
+    this.surfProg = undefined;
+    if (this.texSurf) g.deleteTexture(this.texSurf);
+    if (this.surfFbo) g.deleteFramebuffer(this.surfFbo);
+    this.texSurf = this.surfFbo = undefined;
     if (this.vao) g.deleteVertexArray(this.vao);
     if (this.vbo) g.deleteBuffer(this.vbo);
     for (const t of [this.texBase, this.texScreen, this.texShade, this.texA, this.texB]) if (t) g.deleteTexture(t);
@@ -928,6 +966,21 @@ export class OceanLayer implements CustomLayerInterface {
     }
   }
 
+  private surfaceTarget(g: WebGL2RenderingContext) {
+    const size = this.shadeSize.join('x');
+    if (!this.texSurf || this.surfSize !== size) {
+      this.surfSize = size;
+      this.texSurf ??= g.createTexture()!;
+      this.surfFbo ??= g.createFramebuffer()!;
+      g.bindTexture(g.TEXTURE_2D, this.texSurf);
+      g.texImage2D(g.TEXTURE_2D, 0, g.RGBA16F, this.shadeSize[0], this.shadeSize[1], 0, g.RGBA, g.HALF_FLOAT, null);
+      this.params(g, g.NEAREST);
+      g.bindFramebuffer(g.FRAMEBUFFER, this.surfFbo);
+      g.framebufferTexture2D(g.FRAMEBUFFER, g.COLOR_ATTACHMENT0, g.TEXTURE_2D, this.texSurf, 0);
+    }
+    return this.surfFbo!;
+  }
+
   /** Copy the current framebuffer's viewport into the base or screen texture. */
   capture(g: WebGL2RenderingContext, which: 'base' | 'screen') {
     if (!this.visible || !this.texBase) return;
@@ -990,7 +1043,7 @@ export class OceanLayer implements CustomLayerInterface {
     const D = Math.PI / 180;
     const sun = [Math.sin(az * D) * Math.cos(el * D), Math.cos(az * D) * Math.cos(el * D), Math.sin(el * D)];
     const se = sunEcef(this.time);
-    const time = (performance.now() / 1000) % 20000;
+    const time = (this.clock ?? performance.now() / 1000) % 20000;
     // flashes not refreshed lately (lightning turned off, paused) are over
     if (performance.now() - this.flashAt > 250) this.flashes = [];
 
@@ -1011,7 +1064,10 @@ export class OceanLayer implements CustomLayerInterface {
     } else {
     this.shadeKey = key;
     this.shades++;
-    g.bindFramebuffer(g.FRAMEBUFFER, this.fbo!);
+    const passes: [WebGLProgram, WebGLFramebuffer][] = [[this.shadeProg, this.fbo!]];
+    if (this.mirrored) passes.push([(this.surfProg ??= compile(g, QUAD_VS, SHADE_FS.replace('\n', '\n#define SURFACE\n'))), this.surfaceTarget(g)]);
+    for (const [sp, target] of passes) {
+    g.bindFramebuffer(g.FRAMEBUFFER, target);
     g.viewport(0, 0, this.shadeSize[0], this.shadeSize[1]);
     g.disable(g.BLEND);
     g.disable(g.DEPTH_TEST);
@@ -1020,7 +1076,6 @@ export class OceanLayer implements CustomLayerInterface {
     g.disable(g.SCISSOR_TEST);
     g.depthMask(false);
     g.colorMask(true, true, true, true);
-    const sp = this.shadeProg;
     const L = this.uniforms(g, sp);
     g.useProgram(sp);
     setView(L);
@@ -1065,6 +1120,7 @@ export class OceanLayer implements CustomLayerInterface {
     if (n) g.uniform4fv(L('u_flash'), fl);
     g.bindVertexArray(this.vao!);
     g.drawArrays(g.TRIANGLE_STRIP, 0, 4);
+    }
     }
 
     // 2. full-resolution composite over the key colour

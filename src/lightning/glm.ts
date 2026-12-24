@@ -68,7 +68,7 @@ export class GlmStore {
   /** called when new flashes arrive */
   onData: () => void = () => {};
 
-  private parse(buf: ArrayBuffer, bbox: Bbox): Promise<GlmResponse> {
+  private parse(buf: ArrayBuffer, bbox: Bbox, start: number): Promise<GlmResponse> {
     if (!this.worker) {
       this.worker = new Worker(new URL('./glm.worker.ts', import.meta.url), { type: 'module' });
       this.worker.onmessage = (e: MessageEvent<GlmResponse>) => {
@@ -79,7 +79,7 @@ export class GlmStore {
     const id = ++this.seq;
     return new Promise((res) => {
       this.waiting.set(id, res);
-      this.worker!.postMessage({ id, buf, bbox } satisfies GlmRequest, [buf]);
+      this.worker!.postMessage({ id, buf, bbox, start } satisfies GlmRequest, [buf]);
     });
   }
 
@@ -163,7 +163,7 @@ export class GlmStore {
           if (this.loading.has(fk)) continue;
           const p = this.slot(async () => {
             const buf = await (await fetch(`https://noaa-${s.sat}.s3.amazonaws.com/${k.key}`)).arrayBuffer();
-            const r = await this.parse(buf, sb);
+            const r = await this.parse(buf, sb, k.start);
             if (!r.flashes) throw new Error(r.error);
             this.files.set(fk, toFlashes(r.flashes, k.key));
             this.trim();

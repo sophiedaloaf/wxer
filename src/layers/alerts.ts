@@ -1,13 +1,15 @@
 // Active NWS warnings with polygons (storm-based warnings) from api.weather.gov.
 import * as maplibregl from 'maplibre-gl';
 import { type Map as MlMap, type GeoJSONSource } from 'maplibre-gl';
+import { readWarning, showWarning, type WarningText } from '../ui/warningText.ts';
 
-const COLORS: Record<string, string> = {
+export const COLORS: Record<string, string> = {
   'Tornado Warning': '#ff1f3d',
   'Severe Thunderstorm Warning': '#ffb000',
   'Flash Flood Warning': '#19e07a',
   'Flood Warning': '#00b35c',
   'Special Marine Warning': '#ff9f7a',
+  'Marine Warning': '#ff9f7a', // (as Iowa State's archive calls it)
   'Snow Squall Warning': '#c77dff',
   'Extreme Wind Warning': '#ff6ec7',
   'Dust Storm Warning': '#d4a373',
@@ -36,15 +38,34 @@ const FILLS = LEVELS.map(FILL);
 const ALL = [...FILLS, ...LEVELS.map(GLOW_OUTER), ...LEVELS.map(GLOW_INNER), LINE];
 
 /** 2 = most dangerous (fast, strong pulse), 1 = storm-based warnings, 0 = everything else */
-function levelFor(event: string): number {
+export function levelFor(event: string): number {
   if (/Tornado Warning|Extreme Wind|Tornado Emergency/.test(event)) return 2;
   if (/Severe Thunderstorm Warning|Flash Flood Warning|Snow Squall|Special Marine|Dust Storm Warning/.test(event)) return 1;
   return 0;
 }
 
+/** slide the map so a popup isn't under the bars at the top or the buttons at the sides */
+export function clearOfPanels(map: MlMap, popup: HTMLElement): void {
+  const p = popup.getBoundingClientRect();
+  const box = (sel: string) => {
+    const r = document.querySelector(sel)?.getBoundingClientRect();
+    return r?.width ? r : null;
+  };
+  const phone = window.innerWidth <= 640;
+  // (on a phone the outlook's card is a full-width bar and the menu rail is at the bottom)
+  const top = Math.max(0, ...['.chip-row', ...(phone ? ['#outlook-card'] : [])].map((s) => box(s)?.bottom ?? 0)) + (phone ? 8 : 28);
+  const left = phone ? 8 : (box('.rail')?.right ?? 0) + 8;
+  const right = (box('.tools')?.left ?? window.innerWidth) - 8;
+  const dy = Math.max(0, top - p.top);
+  const dx = p.left < left ? left - p.left : Math.min(0, Math.max(right - p.right, left - p.left));
+  if (dx || dy) map.panBy([-dx, -dy], { duration: 350 });
+}
+
 export class AlertsLayer {
   private map: MlMap;
   private data: GeoJSON.FeatureCollection = { type: 'FeatureCollection', features: [] };
+  /** each warning's full text by id, kept out of the map source (it would be tiled) */
+  private texts = new Map<string, WarningText>();
   private timer?: number;
   visible = true;
   onUpdate?: (count: number, severe: number) => void;
@@ -166,14 +187,25 @@ export class AlertsLayer {
     this.timer = window.setInterval(() => this.refresh(), 120000);
     const map = this.map;
     map.on('click', FILLS, (e) => {
+      if (e.defaultPrevented) return;
       const f = e.features?.[0];
       if (!f) return;
+      e.preventDefault(); // (so what's drawn under it doesn't open a popup too)
       const p = f.properties as Record<string, string>;
+      // (looked up now: a refresh may drop the warning while its popup is open)
+      const text = this.texts.get(p.id);
+      const esc = (s: string) => s.replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`);
+      const facts = (text?.facts ?? []).map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join('');
       const html = `<div class="popup"><div class="popup-title" style="--c:${p.color}">${p.event}</div>
         <div class="popup-sub">${p.sender ?? ''}</div>
-        <div class="popup-body">${(p.headline ?? '').replace(/</g, '&lt;')}</div>
-        <div class="popup-meta">Expires ${new Date(p.expires).toLocaleString([], { hour: 'numeric', minute: '2-digit', month: 'short', day: 'numeric' })}</div></div>`;
-      new maplibregl.Popup({ closeButton: true, maxWidth: '320px', className: 'wx-popup' }).setLngLat(e.lngLat).setHTML(html).addTo(map);
+        ${facts ? `<dl class="popup-facts">${facts}</dl>` : `<div class="popup-body">${esc(p.headline ?? '')}</div>`}
+        <div class="popup-meta">Expires ${new Date(p.expires).toLocaleString([], { hour: 'numeric', minute: '2-digit', month: 'short', day: 'numeric' })}</div>
+        <button type="button" class="traffic-follow">Read full warning</button></div>`;
+      const pop = new maplibregl.Popup({ closeButton: true, maxWidth: '320px', className: 'wx-popup', anchor: 'bottom' }).setLngLat(e.lngLat).setHTML(html).addTo(map);
+      const btn = pop.getElement().querySelector<HTMLButtonElement>('.traffic-follow')!;
+      if (text) btn.onclick = () => showWarning(text);
+      else btn.remove();
+      clearOfPanels(map, pop.getElement());
     });
     map.on('mouseenter', FILLS, () => (map.getCanvas().style.cursor = 'pointer'));
     map.on('mouseleave', FILLS, () => (map.getCanvas().style.cursor = ''));
@@ -190,19 +222,23 @@ export class AlertsLayer {
         headers: { Accept: 'application/geo+json' },
       });
       const j = await res.json();
+      const texts = new Map<string, WarningText>();
       const features = (j.features as GeoJSON.Feature[])
         .filter((f) => f.geometry)
         .map((f) => {
           const p = f.properties as Record<string, string>;
+          const color = COLORS[p.event] ?? '#9fb3c8';
+          texts.set(p.id, readWarning(p, color));
           return {
             type: 'Feature' as const,
             geometry: f.geometry,
             properties: {
+              id: p.id,
               event: p.event,
               headline: p.headline,
               sender: p.senderName,
               expires: p.expires ?? p.ends,
-              color: COLORS[p.event] ?? '#9fb3c8',
+              color,
               major: /Tornado|Severe Thunderstorm|Flash Flood|Extreme Wind|Snow Squall/.test(p.event),
               level: levelFor(p.event),
             },
@@ -211,6 +247,7 @@ export class AlertsLayer {
         // draw the most significant on top
         .sort((a, b) => a.properties.level - b.properties.level);
       this.data = { type: 'FeatureCollection', features };
+      this.texts = texts;
       this.boxes = features.map((f) => bbox(f.geometry));
       (this.map.getSource(ALERT_SOURCE) as GeoJSONSource | undefined)?.setData(this.data);
       this.onUpdate?.(features.length, features.filter((f) => f.properties.level >= 1).length);

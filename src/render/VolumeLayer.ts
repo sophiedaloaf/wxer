@@ -25,6 +25,7 @@
 
 import * as maplibregl from 'maplibre-gl';
 import { globeView } from './globe.ts';
+import { NOISE as BILLOW_N, NOISE_FS as BILLOW_FS } from './CloudTracer.ts';
 import type { CustomLayerInterface, CustomRenderMethodInput, Map as MlMap } from 'maplibre-gl';
 import { GATE0_KM, GATE_KM, LOOKUP_MIN, LOOKUP_N, LOOKUP_STEP, tiltLookup, type Volume } from '../level2/parse.ts';
 import { echoTopKm, type MotionField } from '../level2/prep.ts';
@@ -42,8 +43,108 @@ precision highp float;
 in vec2 v_uv;
 uniform sampler2D u_tex;
 uniform float u_opacity;
+uniform int u_smooth;  // clouds: enlarge with a cubic B-spline, not bilinear (no steps or grain)
+uniform sampler2D u_gi;   // light bounced off the things around (Ultra)
+uniform int u_bounce;     // 1: add it to the clouds; 2: draw what it adds to the map under them
 out vec4 frag;
-void main() { frag = texture(u_tex, v_uv) * u_opacity; }`;
+vec4 spline(vec2 uv) {
+  vec2 size = vec2(textureSize(u_tex, 0));
+  vec2 x = uv * size - 0.5, i = floor(x), f = x - i;
+  // 4×4 texels in four bilinear reads
+  vec2 w0 = (1.0 - f) * (1.0 - f) * (1.0 - f) / 6.0, w1 = (4.0 - 6.0 * f * f + 3.0 * f * f * f) / 6.0;
+  vec2 w3 = f * f * f / 6.0, w2 = 1.0 - w0 - w1 - w3;
+  vec2 a = w0 + w1, b = w2 + w3;
+  vec2 lo = (i - 0.5 + w1 / a) / size, hi = (i + 1.5 + w3 / b) / size;
+  return (texture(u_tex, lo) * a.x + texture(u_tex, vec2(hi.x, lo.y)) * b.x) * a.y +
+         (texture(u_tex, vec2(lo.x, hi.y)) * a.x + texture(u_tex, hi) * b.x) * b.y;
+}
+void main() {
+  frag = u_smooth == 1 ? spline(v_uv) : texture(u_tex, v_uv);
+  if (u_bounce > 0) {
+    vec3 gi = texture(u_gi, v_uv).rgb;
+    if (u_bounce == 2) {
+      frag = vec4(gi * (1.0 - frag.a) * u_opacity, 0.0);
+      return;
+    }
+    // most where they're in shade: sunlit cloud is as bright as it gets
+    float lum = dot(frag.rgb, vec3(0.2126, 0.7152, 0.0722)) / max(frag.a, 1e-3);
+    float cloud = smoothstep(0.12, 0.3, lum);  // (not on the shadows they cast)
+    frag.rgb += gi * frag.a * cloud * 0.4 * max(1.0 - lum, 0.0);
+  }
+  frag *= u_opacity;
+}`;
+
+// Clouds: each march looks through a slightly different point of its pixels, and is
+// averaged into the ones before it at a finer resolution. When the camera has moved, the
+// average is first looked up where each bit of cloud was on screen (from its distance),
+// and kept within the range of colours the new march shows there, so nothing trails.
+const RESOLVE_FS = `#version 300 es
+precision highp float;
+in vec2 v_uv;
+uniform sampler2D u_cur;
+uniform sampler2D u_hist;
+uniform sampler2D u_dist;  // distance along the ray × opacity, opacity
+uniform vec2 u_shift;      // this march's offset, in its texture coordinates
+uniform float u_mix;
+uniform bool u_moved;      // the camera moved since the average was made
+uniform bool u_loose;      // the average may be out of date: hold it to the new march
+uniform mat4 u_invP;
+uniform mat4 u_prevP;
+out vec4 frag;
+// Catmull-Rom (nine bilinear reads): looking the average up again every frame of a move
+// with plain bilinear reads would blur it more and more
+vec4 sharp(vec2 uv) {
+  vec2 size = vec2(textureSize(u_hist, 0));
+  vec2 x = uv * size, c = floor(x - 0.5) + 0.5, f = x - c;
+  vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f)), w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+  vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f)), w3 = f * f * (-0.5 + 0.5 * f), w = w1 + w2;
+  vec2 a = (c - 1.0) / size, b = (c + w2 / w) / size, d = (c + 2.0) / size;
+  return (texture(u_hist, a) * w0.x + texture(u_hist, vec2(b.x, a.y)) * w.x + texture(u_hist, vec2(d.x, a.y)) * w3.x) * w0.y +
+         (texture(u_hist, vec2(a.x, b.y)) * w0.x + texture(u_hist, b) * w.x + texture(u_hist, vec2(d.x, b.y)) * w3.x) * w.y +
+         (texture(u_hist, vec2(a.x, d.y)) * w0.x + texture(u_hist, vec2(b.x, d.y)) * w.x + texture(u_hist, d) * w3.x) * w3.y;
+}
+void main() {
+  vec2 at = v_uv - u_shift;
+  vec4 cur = texture(u_cur, at);
+  frag = cur;
+  if (u_mix >= 1.0) return;
+  vec2 px = 1.0 / vec2(textureSize(u_cur, 0));
+  vec4 hist;
+  if (u_moved) {
+    vec2 d = vec2(0.0);
+    for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) d += texture(u_dist, at + vec2(i, j) * px).xy;
+    if (d.y < 0.01) return;  // clear sky
+    vec2 ndc = v_uv * 2.0 - 1.0;
+    vec4 n4 = u_invP * vec4(ndc, -1.0, 1.0), f4 = u_invP * vec4(ndc, 1.0, 1.0);
+    vec3 rd = normalize((f4.xyz * n4.w - n4.xyz * f4.w) * sign(n4.w));
+    vec4 q = u_prevP * vec4(n4.xyz / n4.w + rd * (d.x / d.y), 1.0);
+    vec2 uv = q.xy / q.w * 0.5 + 0.5;
+    if (q.w <= 0.0 || any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) return;
+    hist = max(sharp(uv), 0.0);
+  } else hist = texture(u_hist, v_uv);
+  if (u_loose) {
+    vec4 m = vec4(0.0), m2 = vec4(0.0);
+    for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) {
+      vec4 c = texture(u_cur, at + vec2(i, j) * px);
+      m += c;
+      m2 += c * c;
+    }
+    m /= 9.0;
+    vec4 sd = 1.25 * sqrt(max(m2 / 9.0 - m * m, 0.0));
+    hist = clamp(hist, m - sd, m + sd);
+  }
+  frag = mix(hist, cur, u_mix);
+}`;
+
+/** sub-pixel offsets: the (2, 3) Halton sequence, centred */
+const OFFSETS = Array.from({ length: 16 }, (_, k) => {
+  const h = (base: number) => {
+    let f = 1, r = 0;
+    for (let i = k + 1; i > 0; i = Math.floor(i / base)) r += (f /= base) * (i % base);
+    return r - 0.5;
+  };
+  return [h(2), h(3)] as const;
+});
 
 // Lightning channels: segments widened to quads in screen space; drawn additively
 // over the composite, dimmed where the volume in front is opaque.
@@ -85,8 +186,12 @@ void main() {
   frag = vec4(c * a * v_bright * (1.0 - 0.6 * occ), 0.0);
 }`;
 
-function marchSource(cart: boolean, two: boolean) {
-  return `#version 300 es
+/** How finely clouds are drawn: 0 as the grid has them, 1 billows carved into them that shade themselves, 2 finer still. */
+export type VolumeDetail = 0 | 1 | 2;
+
+function marchSource(cart: boolean, two: boolean, detail: VolumeDetail, ssr = false) {
+  const src = `#version 300 es
+#define DETAIL ${cart ? detail : 0}
 #define CART ${cart ? 1 : 0}
 #define TWO ${two ? 1 : 0}
 precision highp float;
@@ -102,6 +207,9 @@ uniform float u_top;      // km MSL
 uniform float u_density;
 uniform float u_maxSteps;
 uniform float u_minStep;
+uniform vec2 u_off;       // sub-pixel offset (clouds)
+uniform float u_frame;
+uniform float u_pix;      // pixel size at rest ÷ this march's (coarser while the camera moves)
 uniform vec4 u_clip;      // vertical clip plane: nx, ny, d, enabled
 uniform float u_exag;
 uniform float u_light;
@@ -134,8 +242,10 @@ uniform sampler3D u_cart1;
 uniform vec2 u_cartBox1;
 #endif
 uniform sampler3D u_noise;
+uniform sampler3D u_billow;
 uniform float u_base;     // cloud base, km MSL
 uniform float u_time;     // seconds, drives the boiling of cloud edges
+uniform vec3 u_drift;     // export: how far the noise has travelled (km), and 1 to use it
 uniform vec3 u_sun;       // direction toward the sun
 uniform float u_night;    // 0 day … 1 night: dim, cool moonlit clouds
 uniform sampler2D u_shadow0;  // sunlight reaching the ground through each column
@@ -163,7 +273,10 @@ uniform int u_nt1;
 #endif
 #endif
 
-out vec4 frag;
+layout(location = 0) out vec4 frag;
+#if CART
+layout(location = 1) out vec2 dist;  // mean distance of what's seen × opacity, opacity
+#endif
 
 const float RE = ${(6371 * 4 / 3).toFixed(3)};
 const float G0 = ${GATE0_KM.toFixed(4)};
@@ -290,12 +403,79 @@ vec3 shadeSurface(vec3 col, vec3 n, vec3 rd, float z) {
 vec4 sampleCart(sampler3D tex, vec2 box, vec3 q) {
   vec3 uvw = vec3((q.xy + box.x) / (2.0 * box.x), q.z / box.y);
   if (any(lessThan(uvw, vec3(0.0))) || any(greaterThan(uvw, vec3(1.0)))) return vec4(0.0);
-  return texture(tex, uvw);
+  return textureLod(tex, uvw, 0.0);
 }
+// both scans' clouds, blended
+vec4 cloudMix(vec3 q0, vec3 q1) {
+  vec4 s = sampleCart(u_cart0, u_cartBox0, q0);
+#if TWO
+  vec4 s1 = sampleCart(u_cart1, u_cartBox1, q1);
+  if (u_w > 1.0) {
+    // carried past the latest scan: only the density follows the trend, and growth
+    // only strengthens cloud the latest scan already has (no new features appear);
+    // light and material stay those of the latest scan
+    float e = u_w - 1.0;
+    // (faint echo is left alone, or a boost would lift it past the edge erosion)
+    float grow = max(s1.r - s.r, 0.0) * smoothstep(0.12, 0.3, s1.r), decay = max(s.r - s1.r, 0.0);
+    s = vec4(clamp(s1.r + e * (0.6 * grow - decay), 0.0, 1.0), s1.gba);
+  } else s = mix(s, s1, u_w);
+#endif
+  return s;
+}
+vec4 cloudAt(vec3 p) {
+  vec3 q0 = vec3(advect(u_mot0, u_motR0, u_dt0, p.xy), p.z), q1 = q0;
+#if TWO
+  q1 = vec3(advect(u_mot1, u_motR1, u_dt1, p.xy), p.z);
+#endif
+  return cloudMix(q0, q1);
+}
+vec3 albedoOf(float code) {
+  float m = code * 3.0;  // 0 cloud, 1 rain, 2 hail, 3 debris
+  vec3 rainC = vec3(0.52, 0.57, 0.64);
+  vec3 hailC = vec3(0.82, 0.9, 1.0);
+  vec3 debrisC = vec3(0.34, 0.27, 0.2);
+  return m < 1.0 ? mix(vec3(1.0), rainC, m) : m < 2.0 ? mix(rainC, hailC, m - 1.0) : mix(hailC, debrisC, m - 2.0);
+}
+vec3 shade(vec4 s, float sunT, float skyT, float fwd) {
+  vec3 col = albedoOf(s.b) * (vec3(1.0, 0.96, 0.88) * (0.06 + 1.05 * sunT + fwd) + vec3(0.5, 0.6, 0.76) * (0.18 + 0.42 * skyT));
+  return col * mix(vec3(1.0), vec3(0.3, 0.34, 0.43), u_night);
+}
+#if DETAIL > 0
+// Billows cut into the grid's soft cloud, as the ray tracer does (CloudTracer): rounded heads
+// from three or four sizes of noise, riding with the storms. e: the grid's extinction there.
+// around: how thick the cloud is thereabouts, so thin veils and solid towers are carved alike.
+float around0(vec3 q0, vec3 q1) {
+  vec3 uvw = vec3((q0.xy + u_cartBox0.x) / (2.0 * u_cartBox0.x), q0.z / u_cartBox0.y);
+  float a = textureLod(u_cart0, uvw, 2.4).r;
+#if TWO
+  uvw = vec3((q1.xy + u_cartBox1.x) / (2.0 * u_cartBox1.x), q1.z / u_cartBox1.y);
+  a = mix(a, textureLod(u_cart1, uvw, 2.4).r, min(u_w, 1.0));
+#endif
+  return a;
+}
+float carved(float e, float around, vec3 p, float foot, bool rough) {
+  vec3 q = vec3(p.xy - u_drift.xy, p.z * u_exag);
+  float l = log2(max(foot, 1e-3) * ${BILLOW_N.toFixed(1)});
+  vec3 a = textureLod(u_billow, q / 17.0 - vec3(0.0, 0.0, u_time * 0.0012), max(l - 4.09, 0.0)).rgb;
+  vec2 small = vec2(0.5);
+  if (!rough) {
+    small.x = textureLod(u_billow, q / 4.7 + a.r * 0.12 - vec3(0.0, 0.0, u_time * 0.003), max(l - 2.23, 0.0)).b;
+#if DETAIL > 1
+    small.y = textureLod(u_billow, q.zxy / 1.7 + 0.37, max(l - 0.77, 0.0)).g;
+#endif
+  }
+  float n = 1.0 - (a.r * 0.16 + a.g * 0.48 + small.x * 0.25 + small.y * 0.11);
+  n = clamp((n - 0.5) * 2.0 + 0.5, 0.0, 1.0);
+  float top = clamp(around * 2.6, max(e, 0.04), 1.0);
+  float c = min(top * smoothstep(n * 0.8, n * 0.8 + 0.22, e / top), min(1.0, e * 1.35));
+  return mix(e, c, smoothstep(u_base - 0.3, u_base + 0.3, p.z));
+}
+float sigmaOf(float e) { return e * (5.0 + ${detail > 1 ? '22.0' : '14.0'} * smoothstep(0.15, 0.7, e)) * u_density; }
+#endif
 #endif
 
 void main() {
-  vec2 ndc = gl_FragCoord.xy / u_viewport * 2.0 - 1.0;
+  vec2 ndc = (gl_FragCoord.xy + u_off) / u_viewport * 2.0 - 1.0;
   vec4 n4 = u_invP * vec4(ndc, -1.0, 1.0);
   vec4 f4 = u_invP * vec4(ndc, 1.0, 1.0);
   vec3 ro = n4.xyz / n4.w;
@@ -336,14 +516,28 @@ void main() {
 
   float seg = tf - tn;
   float dt = max(u_minStep, seg / u_maxSteps);
+#if DETAIL > 0
+  // steps about as long as a pixel is wide there
+  float fine = pixAng * u_pix;
+  dt = max(u_minStep, tn * fine);
+#endif
+#if CART
+  // evenly spread between neighbours, and over successive frames, so it averages out
+  float jitter = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))) + u_frame * 0.61803399);
+#else
   float jitter = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453);
+#endif
   vec4 acc = vec4(0.0);
+  float far = 0.0;
   float t = tn + dt * jitter;
   float prevK = 0.0;
   vec3 prevP = ro + rd * t;
   bool prevClipped = true;
   for (int i = 0; i < 1400; i++) {
     if (t >= tf) break;
+#if DETAIL > 0
+    dt = max(u_minStep, t * fine);
+#endif
     vec3 p = ro + rd * t;
     if (u_clip.w > 0.5 && dot(u_clip.xy, p.xy) + u_clip.z > 0.0) {
       prevClipped = true;
@@ -373,34 +567,59 @@ void main() {
     }
     t += dt;
 #if CART
-    vec4 s = sampleCart(u_cart0, u_cartBox0, q0);
-#if TWO
-    vec4 s1 = sampleCart(u_cart1, u_cartBox1, q1);
-    if (u_w > 1.0) {
-      // carried past the latest scan: only the density follows the trend, and growth
-      // only strengthens cloud the latest scan already has (no new features appear);
-      // light and material stay those of the latest scan
-      float e = u_w - 1.0;
-      // (faint echo is left alone, or a boost would lift it past the edge erosion)
-      float grow = max(s1.r - s.r, 0.0) * smoothstep(0.12, 0.3, s1.r), decay = max(s.r - s1.r, 0.0);
-      s = vec4(clamp(s1.r + e * (0.6 * grow - decay), 0.0, 1.0), s1.gba);
-    } else s = mix(s, s1, u_w);
-#endif
+    vec4 s = cloudMix(q0, q1);
     float ext = s.r;
+#if DETAIL > 0
+    if (ext < 0.004) { t += dt; continue; }  // (strides through clear air)
+    float foot = t * fine, near = around0(q0, q1);
+    ext = carved(ext, near, p, foot, false);
+    if (ext <= 0.002) continue;
+    float sigma = sigmaOf(ext);
+    float alpha = 1.0 - exp(-sigma * dt);
+    // The billows shade themselves: a short walk toward the sun through the same detail,
+    // then the grid's own light for all the cloud beyond. Light scattered many times gets
+    // through far more than a straight ray would: the slower terms.
+    float od = 0.0, reach = 0.0, st = ${detail > 1 ? '0.12' : '0.22'};
+    vec4 v = s;
+    vec3 o = vec3(0.0);
+    if (acc.a < 0.9) {
+      for (int k = 0; k < ${detail > 1 ? 6 : 3}; k++) {
+        o = u_sun * (reach + st * 0.6);
+        v = cloudMix(q0 + o, q1 + o);
+        if (v.r > 0.004) od += sigmaOf(carved(v.r, near, p + o, max(foot, st * 0.5), k > ${detail > 1 ? 3 : 1})) * st;
+        reach += st;
+        st *= 1.7;
+      }
+    }
+    float beyond = mix(1.0, pow(v.g, 0.65), smoothstep(0.0, 0.06, v.r));
+    float sunT = beyond * (0.55 * exp(-od * 1.2) + 0.3 * exp(-od * 0.25) + 0.15 * exp(-od * 0.05));
+    float skyT = s.a;
+#if DETAIL > 1
+    // and less of the sky reaches into the creases
+    o = vec3(0.0, 0.0, 0.45);
+    v = cloudMix(q0 + o, q1 + o);
+    skyT *= 0.45 + 0.55 * exp(-sigmaOf(carved(v.r, near, p + o, 0.3, true)) * 0.2);
+#endif
+#else
     if (ext < 0.004) continue;
     // cloud edges billow: erode thin extinction with noise that travels with the cloud
     float above = smoothstep(u_base - 0.3, u_base + 0.3, p.z);
     // Fine detail evolves in place: three offset copies of the noise fade in and out
     // in turn (renormalised so contrast stays constant), and drift upward like
     // rising turrets. Shapes churn without the cloud itself going anywhere.
-    vec3 qa = q0 * vec3(0.07, 0.07, 0.16);
-    vec3 qb = q0 * vec3(0.19, 0.19, 0.4) + vec3(0.0, 0.0, -u_time * 0.012);
+    // (exported video: carried at the storms' mean motion, so it doesn't jump at each new scan)
+    vec3 qn = u_drift.z > 0.5 ? vec3(p.xy - u_drift.xy, p.z) : q0;
+    vec3 qa = qn * vec3(0.07, 0.07, 0.16);
+    vec3 qb = qn * vec3(0.19, 0.19, 0.4) + vec3(0.0, 0.0, -u_time * 0.012);
     float ph = u_time * 0.21;
     vec3 wt = max(vec3(0.0), 0.5 + 0.5 * cos(ph + vec3(0.0, 2.094, 4.189)));
-    vec3 nb = vec3(texture(u_noise, qb).r, texture(u_noise, qb + vec3(0.37, 0.71, 0.13)).r,
-                   texture(u_noise, qb + vec3(0.83, 0.29, 0.57)).r) - 0.5;
+    // read at the mip level a pixel (or a step) covers: finer detail would alias into speckle
+    float lod = log2(max(max(t * pixAng * u_pix * 1.7, dt), 1e-3) * float(${NOISE_N}));
+    float lf = max(lod + log2(0.19), 0.0), lc = max(lod + log2(0.07), 0.0);
+    vec3 nb = vec3(textureLod(u_noise, qb, lf).r, textureLod(u_noise, qb + vec3(0.37, 0.71, 0.13), lf).r,
+                   textureLod(u_noise, qb + vec3(0.83, 0.29, 0.57), lf).r) - 0.5;
     float fine = 0.5 + dot(wt, nb) / max(length(wt), 1e-3);
-    float coarse = texture(u_noise, qa + vec3(0.0, 0.0, -u_time * 0.004)).r;
+    float coarse = textureLod(u_noise, qa + vec3(0.0, 0.0, -u_time * 0.004), lc).r;
     // Far away (low over the horizon) a pixel or a step covers more than the noise
     // wavelength: unresolved detail would just sparkle as it animates, so it fades
     // to its mean (fine ~5 km, coarse ~14 km wavelengths).
@@ -415,17 +634,17 @@ void main() {
     if (ext <= 0.0) continue;
     float sigma = ext * 6.0 * u_density;
     float alpha = 1.0 - exp(-sigma * dt);
-    float m = s.b * 3.0;  // 0 cloud, 1 rain, 2 hail, 3 debris
-    vec3 rainC = vec3(0.52, 0.57, 0.64);
-    vec3 hailC = vec3(0.82, 0.9, 1.0);
-    vec3 debrisC = vec3(0.34, 0.27, 0.2);
-    vec3 alb = m < 1.0 ? mix(vec3(1.0), rainC, m) : m < 2.0 ? mix(rainC, hailC, m - 1.0) : mix(hailC, debrisC, m - 2.0);
     float sunT = pow(s.g, 0.65);
     float skyT = s.a;
+#endif
+    vec3 alb = albedoOf(s.b);
     // forward scattering brightens edges seen against the sun (silver lining)
     float fwd = pow(max(dot(rd, u_sun), 0.0), 6.0) * (1.0 - ext) * 0.8;
-    vec3 col = alb * (vec3(1.0, 0.96, 0.88) * (0.06 + 1.05 * sunT + fwd) + vec3(0.5, 0.6, 0.76) * (0.18 + 0.42 * skyT));
-    col *= mix(vec3(1.0), vec3(0.3, 0.34, 0.43), u_night);
+    vec3 col = shade(s, sunT, skyT, fwd);
+#if DETAIL > 0
+    // (a soft shoulder: sunlit heads keep their shape instead of all reaching white)
+    col = 1.0 - exp(-col * vec3(1.42, 1.44, 1.5));
+#endif
     float fl = 0.0;
     for (int f = 0; f < 8; f++) {
       if (f >= u_nFlash) break;
@@ -437,6 +656,7 @@ void main() {
     // a flash lights the cloud from within, scattering out through it
     col += alb * vec3(0.76, 0.83, 1.0) * fl * 4.5;
     acc.rgb += (1.0 - acc.a) * alpha * min(col, vec3(1.2 + fl * 2.0));
+    far += (1.0 - acc.a) * alpha * t;
     acc.a += (1.0 - acc.a) * alpha;
     if (acc.a > 0.985) break;
 #else
@@ -500,14 +720,191 @@ void main() {
       // fades out toward the edge of the volume, so its rim leaves no hard line
       float sh = (1.0 - lit) * u_shadowK * (1.0 - u_night) * (1.0 - smoothstep(0.85, 1.0, rg / u_R));
       acc.rgb += (1.0 - acc.a) * sh * vec3(0.0, 0.006, 0.02);
+      far += (1.0 - acc.a) * sh * tg;
       acc.a += (1.0 - acc.a) * sh;
     }
   }
 #endif
   if (acc.a < 0.003) discard;
   frag = acc;
+#if CART
+  dist = vec2(far, acc.a);
+#endif
 }`;
+  return ssr ? src.slice(0, src.indexOf('void main()')).replace('layout(location = 1) out vec2 dist;', '') + SSR_MAIN : src;
 }
+
+// ---- Ultra: light between the clouds and what's around them, from what's on screen ----
+//
+// Both work on the finished picture of the clouds and how far away each part of it is.
+
+/** shared: where things on screen are. Distances are along each pixel's own ray. */
+const SCREEN = `
+uniform mat4 u_P;
+uniform mat4 u_prevP;
+uniform sampler2D u_shown;   // the clouds as averaged so far (premultiplied)
+uniform sampler2D u_distT;   // distance × opacity, opacity
+uniform sampler2D u_last;    // this pass's own running average
+uniform float u_mix;         // how much of it the new picture replaces
+uniform float u_seed;
+float rnd1(vec2 p) { return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))) + u_seed * 0.61803399); }
+float rnd2(vec2 p) { return fract(52.9829189 * fract(dot(p.yx + 37.0, vec2(0.06711056, 0.00583715))) + u_seed * 0.75487767); }
+void rayAt(vec2 uv, out vec3 ro, out vec3 rd) {
+  vec4 n4 = u_invP * vec4(uv * 2.0 - 1.0, -1.0, 1.0), f4 = u_invP * vec4(uv * 2.0 - 1.0, 1.0, 1.0);
+  ro = n4.xyz / n4.w;
+  rd = normalize((f4.xyz * n4.w - n4.xyz * f4.w) * sign(n4.w));
+}
+bool inside(vec2 uv) { return all(greaterThan(uv, vec2(0.0))) && all(lessThan(uv, vec2(1.0))); }
+vec4 averaged(vec4 now, vec3 p) {
+  vec4 q = u_prevP * vec4(p, 1.0);
+  vec2 uv = q.xy / q.w * 0.5 + 0.5;
+  return q.w > 0.0 && inside(uv) ? mix(texture(u_last, uv), now, u_mix) : now;
+}`;
+
+// Bounce light (SSGI): each pixel looks at the lit things around it on screen, clouds and
+// ground, and adds up what they throw its way. Bright storms light the land under them, the
+// ground lights the clouds' undersides, and one tower lights the next.
+const GI_FS = `#version 300 es
+precision highp float;
+uniform mat4 u_invP;
+uniform vec2 u_viewport;
+uniform float u_ground;
+uniform float u_exag;
+uniform sampler2D u_map;     // the map under the clouds
+out vec4 frag;
+${SCREEN}
+const float REACH = 28.0;  // km
+// what's seen there, and where: mostly cloud, else the ground (false: sky)
+bool seen(vec2 uv, out vec3 p, out float a, out float km) {
+  vec3 ro, rd;
+  rayAt(uv, ro, rd);
+  vec2 d = texture(u_distT, uv).xy;
+  a = d.y;
+  if (a > 0.5) km = d.x / d.y;
+  else {
+    km = (u_ground - ro.z) / rd.z;
+    if (rd.z > -1e-4 || km < 0.0) {
+      if (a < 0.05) return false;
+      km = d.x / d.y;
+    }
+  }
+  p = ro + rd * km;
+  return true;
+}
+void main() {
+  vec2 uv = gl_FragCoord.xy / u_viewport;
+  frag = vec4(0.0);
+  vec3 p, q, ro, rd, ro2, rd2;
+  float a, b, km, km2;
+  rayAt(uv, ro, rd);
+  rayAt(uv + vec2(0.0, 1.0 / u_viewport.y), ro2, rd2);
+  float ang = length(rd2 - rd);
+  if (!seen(uv, p, a, km)) return;
+  bool ground = p.z < u_ground + 0.4;
+  float px = max(km * ang, 1e-4);                         // km a pixel spans there
+  float reach = clamp(REACH / px, 4.0, u_viewport.y * 0.5);
+  float turn = rnd1(gl_FragCoord.xy) * 6.2831853, along = rnd2(gl_FragCoord.xy);
+  vec3 sum = vec3(0.0);
+  const int DIRS = 4, STEPS = 6;
+  for (int i = 0; i < DIRS; i++) {
+    float th = turn + float(i) * 1.5707963;
+    vec2 dir = vec2(cos(th), sin(th));
+    for (int k = 0; k < STEPS; k++) {
+      float u = (float(k) + along) / float(STEPS);
+      float r = reach * u * u;
+      vec2 at = uv + dir * r / u_viewport;
+      if (!inside(at) || !seen(at, q, b, km2)) continue;
+      vec4 c = texture(u_shown, at);
+      vec3 light = c.rgb + (1.0 - c.a) * texture(u_map, at).rgb;
+      vec3 v = (q - p) * vec3(1.0, 1.0, u_exag);
+      float d2 = dot(v, v);
+      float face = ground ? max(v.z, 0.0) / sqrt(d2 + 1e-3) : 0.5;  // (a cloud takes light from all sides)
+      float wide = km2 * ang;
+      // the patch of scene this look stands for: a ring segment, as big as it is there
+      float patch_ = 6.2831853 * r * reach * 2.0 * u / float(STEPS * DIRS) * wide * wide;
+      sum += light * min(face * patch_ / (3.14159265 * (d2 + 1.0)), 0.5);
+    }
+  }
+  frag = averaged(vec4(min(sum, vec3(1.5)), 1.0), p);
+}`;
+
+// Reflections (SSR): off the water's waves, the ray is followed across the screen to the
+// clouds in view, at their full detail. What it can't find there (off the edge of the
+// screen, or behind something) is marched through the cloud volume instead, more simply.
+const SSR_MAIN = `
+uniform sampler2D u_surf;    // the water in view (OceanLayer's surface)
+uniform sampler2D u_solid;   // buildings standing in front of it
+uniform int u_hasSolid;
+${SCREEN}
+void main() {
+  vec2 uv = gl_FragCoord.xy / u_viewport;
+  frag = vec4(0.0);
+  vec3 ro, rd;
+  rayAt(uv, ro, rd);
+  float tg = (u_ground - ro.z) / rd.z;
+  if (rd.z > -1e-4 || tg < 0.0) return;
+  vec4 w = texture(u_surf, uv);
+  if (u_hasSolid == 1) w.a *= 1.0 - texture(u_solid, uv).a;
+  if (w.a < 0.01) return;
+  vec3 g = ro + rd * tg;
+  // one facet of the waves: those drawn, and by chance those too small to see (calmed, as
+  // the ray tracer does, so a storm's image doesn't smear away). Heights as they're shown.
+  vec3 V = -normalize(vec3(rd.xy, rd.z * u_exag));
+  float an = 6.2831853 * rnd1(gl_FragCoord.xy), j = rnd2(gl_FragCoord.xy);
+  float am = fract(j * 7.31 + u_seed * 0.569840291);
+  vec2 slope = w.xy / sqrt(max(0.05, 1.0 - dot(w.xy, w.xy))) + sqrt(-w.z * 0.3 * log(1.0 - am * 0.99)) * vec2(cos(an), sin(an));
+  vec3 H = normalize(vec3(slope, 1.0));
+  float vh = dot(V, H);
+  vec4 found = vec4(0.0);
+  if (vh > 0.0) {
+    float F = 0.04 + 0.96 * pow(1.0 - vh, 5.0);
+    F = min(F * min(vh / max(V.z * H.z, 1e-3), 2.0), 1.0) * w.a;
+    vec3 R = reflect(-V, H);
+    vec3 d = normalize(vec3(R.xy, max(abs(R.z), 1e-3) / u_exag));
+    // out of the top or the rim of the clouds' box
+    float gb = dot(g.xy, d.xy), ga = max(dot(d.xy, d.xy), 1e-6), gc = dot(g.xy, g.xy) - u_R * u_R;
+    float end = gc < 0.0 ? min((u_top - g.z) / d.z, (-gb + sqrt(gb * gb - ga * gc)) / ga) : 0.0;
+    float first = min(0.6 / max(d.z, 1e-3), end * 0.25);
+    // across the screen
+    const int N = 40;
+    for (int i = 0; i < N; i++) {
+      float s = (float(i) + j) / float(N), t = first + (end - first) * s * s;
+      if (t >= end || found.a > 0.97) break;
+      vec3 p = g + d * t;
+      vec4 c4 = u_P * vec4(p, 1.0);
+      vec2 at = c4.xy / c4.w * 0.5 + 0.5;
+      if (c4.w <= 0.0 || !inside(at)) break;
+      vec2 dd = texture(u_distT, at).xy;
+      if (dd.y < 0.02) continue;
+      vec3 o2, r2;
+      rayAt(at, o2, r2);
+      float thick = 2.0 + (end - first) * 2.0 * s / float(N);
+      float hit = 1.0 - smoothstep(thick * 0.6, thick, abs(length(p - o2) - dd.x / dd.y));
+      if (hit <= 0.0) continue;
+      vec4 c = texture(u_shown, at) * hit;
+      found += (1.0 - found.a) * c;
+    }
+    // through the volume
+    if (found.a < 0.9) {
+      vec4 m = vec4(0.0);
+      const int M = 36;
+      for (int i = 0; i < M; i++) {
+        float s = (float(i) + j) / float(M), t = first + (end - first) * s * s, dt = (end - first) * 2.0 * s / float(M);
+        vec3 p = g + d * t;
+        vec4 v = cloudAt(p);
+        float e = clamp(v.r * 1.725 - 0.435, 0.0, 1.0);
+        if (e <= 0.0) continue;
+        float al = 1.0 - exp(-e * 6.0 * u_density * dt);
+        m.rgb += (1.0 - m.a) * al * min(shade(v, pow(v.g, 0.65), v.a, 0.0), vec3(1.2));
+        m.a += (1.0 - m.a) * al;
+        if (m.a > 0.97) break;
+      }
+      found += (1.0 - found.a) * m;
+    }
+    found *= F;
+  }
+  frag = averaged(found, g);
+}`;
 
 function compile(gl: WebGL2RenderingContext, vs: string, fs: string): WebGLProgram {
   const mk = (type: number, src: string) => {
@@ -641,6 +1038,16 @@ interface GLTex {
   used: number;
 }
 
+/** a running average of light, and the camera it was last drawn from */
+interface Light {
+  t: { tex: WebGLTexture; fb: WebGLFramebuffer }[];
+  w: number;
+  h: number;
+  n: number;
+  seed: number;
+  P?: Float64Array;
+}
+
 const TEX_BUDGET = 420e6;
 
 export class VolumeLayer implements CustomLayerInterface {
@@ -657,9 +1064,27 @@ export class VolumeLayer implements CustomLayerInterface {
   private vao?: WebGLVertexArrayObject;
   private fbo?: WebGLFramebuffer;
   private fboTex?: WebGLTexture;
+  /** how far away the clouds of the last march are (where float targets are supported) */
+  private distTex?: WebGLTexture;
   private fboSize = [0, 0];
+  // clouds' running average: two targets, read and written in turn
+  private resolve?: WebGLProgram;
+  private rloc: Record<string, WebGLUniformLocation | null> = {};
+  private hist: { tex: WebGLTexture; fb: WebGLFramebuffer }[] = [];
+  private histSize = [0, 0];
+  private histFloat = false;
+  /** marches averaged so far (0: start over), and the options and camera they're of */
+  private histN = 0;
+  private histOpts = '';
+  private histP?: Float64Array;
+  /** another scan was put up since the last march */
+  private histNew = false;
+  private histDt = 0;
+  private histFlash = false;
+  /** the texture the last march ended up in */
+  private shown?: WebGLTexture;
   private texCache = new Map<object, GLTex>();
-  private fixed: Partial<Record<'lut' | 'maskLut' | 'warp' | 'noise' | 'zeroMot' | 'noShadow', WebGLTexture>> = {};
+  private fixed: Partial<Record<'lut' | 'maskLut' | 'warp' | 'noise' | 'billow' | 'zeroMot' | 'noShadow', WebGLTexture>> = {};
   private floatLinear = false;
 
   private slots: Slot[] = [];
@@ -684,6 +1109,22 @@ export class VolumeLayer implements CustomLayerInterface {
   visible = false;
   maxSteps = 600;
   minStep = 0.3;
+  /** …and while the camera moves, at most */
+  moving = 0.35;
+  /** how finely clouds are drawn */
+  detail: VolumeDetail = 0;
+  /** Ultra: reflections of the clouds in water, and light bounced between clouds and ground */
+  bounce = false;
+  /** the water in view and what stands in front of it, for the reflections */
+  water: () => { water?: WebGLTexture; solid?: WebGLTexture } = () => ({});
+  /** the clouds' fine detail rides along by this much, km */
+  carried: [number, number] = [0, 0];
+  /** milliseconds of the graphics card's time a march may take before it drops resolution (0: any) */
+  budget = 0;
+  /** what they cost lately, ms per million pixels, and the share of `quality` that leaves */
+  private cost = 0;
+  private ease = 1;
+  private timer?: { ext: { TIME_ELAPSED_EXT: number; GPU_DISJOINT_EXT: number } | null; q: WebGLQuery | null; mp: number };
   /** frames marched (for diagnostics) */
   marches = 0;
 
@@ -693,8 +1134,12 @@ export class VolumeLayer implements CustomLayerInterface {
     const g = gl as WebGL2RenderingContext;
     this.gl = g;
     this.floatLinear = !!g.getExtension('OES_texture_float_linear');
+    // (without it, 8 bits: the average settles a little less finely)
+    this.histFloat = !!(g.getExtension('EXT_color_buffer_float') ?? g.getExtension('EXT_color_buffer_half_float'));
+    this.resolve = compile(g, QUAD_VS, RESOLVE_FS);
+    for (const n of ['u_cur', 'u_hist', 'u_dist', 'u_shift', 'u_mix', 'u_moved', 'u_loose', 'u_invP', 'u_prevP']) this.rloc[n] = g.getUniformLocation(this.resolve, n);
     this.comp = compile(g, QUAD_VS, COMPOSITE_FS);
-    for (const n of ['u_tex', 'u_opacity']) this.cloc[n] = g.getUniformLocation(this.comp, n);
+    for (const n of ['u_tex', 'u_opacity', 'u_smooth', 'u_gi', 'u_bounce']) this.cloc[n] = g.getUniformLocation(this.comp, n);
     this.quad = g.createBuffer()!;
     this.vao = g.createVertexArray()!;
     g.bindVertexArray(this.vao);
@@ -719,7 +1164,16 @@ export class VolumeLayer implements CustomLayerInterface {
       for (const t of this.texCache.values()) g.deleteTexture(t.tex);
       for (const t of Object.values(this.fixed)) if (t) g.deleteTexture(t);
       if (this.fboTex) g.deleteTexture(this.fboTex);
+      if (this.distTex) g.deleteTexture(this.distTex);
       if (this.fbo) g.deleteFramebuffer(this.fbo);
+      for (const t of this.hist) {
+        g.deleteTexture(t.tex);
+        g.deleteFramebuffer(t.fb);
+      }
+      if (this.resolve) g.deleteProgram(this.resolve);
+      this.dropLight();
+      if (this.giProg) g.deleteProgram(this.giProg.prog);
+      if (this.timer?.q) g.deleteQuery(this.timer.q);
       if (this.quad) g.deleteBuffer(this.quad);
       if (this.vao) g.deleteVertexArray(this.vao);
       for (const p of this.progs.values()) g.deleteProgram(p.prog);
@@ -731,14 +1185,19 @@ export class VolumeLayer implements CustomLayerInterface {
     this.boltProg = this.boltVao = this.boltBuf = undefined;
     this.texCache.clear();
     this.progs.clear();
+    this.giProg = this.timer = undefined;
     this.fixed = {};
-    this.fbo = this.fboTex = undefined;
+    this.fbo = this.fboTex = this.distTex = this.shown = undefined;
+    this.hist = [];
+    this.histSize = [0, 0];
+    this.histN = 0;
     this.fboSize = [0, 0];
     this.gl = undefined;
   }
 
   /** Set the volumes to draw: one, or two blended with weight w toward the second (beyond 1 for cloud trends). */
   setSlots(slots: Slot[], w = 0) {
+    if (slots.length !== this.slots.length || slots.some((s, i) => s.src !== this.slots[i].src)) this.histNew = true;
     this.slots = slots.slice(0, 2);
     // w > 1 extrapolates past the second volume (live cloud trend); only cloud volumes use it
     const hi = this.slots[0]?.src.kind === 'cart' ? 2 : 1;
@@ -761,6 +1220,7 @@ export class VolumeLayer implements CustomLayerInterface {
     this.style = style;
     this.styleDirty = true;
     this.vis = visibleIntervals(style);
+    this.histN = 0;
     this.version++;
     this.map?.triggerRepaint();
   }
@@ -807,8 +1267,18 @@ export class VolumeLayer implements CustomLayerInterface {
     }
   }
 
+  /** Export (src/export): how far the cloud detail has been carried, km. null = with each scan */
+  drift: [number, number] | null = null;
+  /** Export: draw this picture instead of marching (the ray tracer's), and note the view it needs. */
+  hold: { site: SiteInfo; tex: WebGLTexture | null; view?: { inv: Float64Array; w: number; h: number } } | null = null;
+  /** Export: march once more into the average. */
+  again() {
+    this.version++;
+  }
+
   /** Anything else that changes the picture (mode, exaggeration, quality…). */
   invalidate() {
+    this.histN = 0;
     this.version++;
     this.map?.triggerRepaint();
   }
@@ -816,19 +1286,27 @@ export class VolumeLayer implements CustomLayerInterface {
   /** Cut the volume along a vertical plane through a→b (lng/lat); the half nearer the camera is removed. */
   setClip(line: [[number, number], [number, number]] | null) {
     this.clipLine = line;
+    this.histN = 0;
     this.version++;
     this.map?.triggerRepaint();
+  }
+
+  /** what the picture was last drawn from: the way back from the screen to km around the radar (x east, y north, z above sea level) */
+  seen: { inv: Float64Array; lat: number; lon: number } | null = null;
+  get clip() {
+    return this.clipLine;
   }
 
   private kmToMerc(lat: number, lon: number) {
     return maplibregl.MercatorCoordinate.fromLngLat([lon, lat]).meterInMercatorCoordinateUnits() * 1000;
   }
 
-  private program(cart: boolean, two: boolean) {
-    const key = `${+cart}${+two}`;
+  private program(cart: boolean, two: boolean, ssr = false) {
+    const detail = cart && !ssr ? this.detail : 0;
+    const key = `${+cart}${+two}${detail}${+ssr}`;
     let p = this.progs.get(key);
     if (!p) {
-      const prog = compile(this.gl!, QUAD_VS, marchSource(cart, two));
+      const prog = compile(this.gl!, QUAD_VS, marchSource(cart, two, detail, ssr));
       p = { prog, loc: new Map() };
       this.progs.set(key, p);
     }
@@ -855,7 +1333,9 @@ export class VolumeLayer implements CustomLayerInterface {
   private evict() {
     let total = 0;
     for (const t of this.texCache.values()) total += t.bytes;
-    if (total <= TEX_BUDGET) return;
+    // (Ultra's grids are 150 MB each)
+    const budget = this.bounce ? TEX_BUDGET * 2 : TEX_BUDGET;
+    if (total <= budget) return;
     const keep = new Set<object>();
     for (const s of this.slots) {
       keep.add(s.src.occ);
@@ -871,7 +1351,7 @@ export class VolumeLayer implements CustomLayerInterface {
     }
     const order = [...this.texCache.entries()].filter(([k]) => !keep.has(k)).sort((a, b) => a[1].used - b[1].used);
     for (const [k, t] of order) {
-      if (total <= TEX_BUDGET) break;
+      if (total <= budget) break;
       this.gl!.deleteTexture(t.tex);
       this.texCache.delete(k);
       total -= t.bytes;
@@ -923,7 +1403,10 @@ export class VolumeLayer implements CustomLayerInterface {
       g.bindTexture(g.TEXTURE_3D, t);
       g.texImage3D(g.TEXTURE_3D, 0, g.RGBA8, src.n, src.n, src.nz, 0, g.RGBA, g.UNSIGNED_BYTE, src.rgba);
       this.params(g, g.TEXTURE_3D, g.LINEAR);
-      return [t, src.rgba.length];
+      // (coarser copies: how thick the cloud is around a point)
+      g.generateMipmap(g.TEXTURE_3D);
+      g.texParameteri(g.TEXTURE_3D, g.TEXTURE_MIN_FILTER, g.LINEAR_MIPMAP_LINEAR);
+      return [t, src.rgba.length * 1.15];
     });
   }
 
@@ -1008,10 +1491,39 @@ export class VolumeLayer implements CustomLayerInterface {
       this.fixed.noise = g.createTexture()!;
       g.bindTexture(g.TEXTURE_3D, this.fixed.noise);
       g.texImage3D(g.TEXTURE_3D, 0, g.R8, NOISE_N, NOISE_N, NOISE_N, 0, g.RED, g.UNSIGNED_BYTE, buildNoise());
-      g.texParameteri(g.TEXTURE_3D, g.TEXTURE_MIN_FILTER, g.LINEAR);
+      g.generateMipmap(g.TEXTURE_3D);
+      g.texParameteri(g.TEXTURE_3D, g.TEXTURE_MIN_FILTER, g.LINEAR_MIPMAP_LINEAR);
       g.texParameteri(g.TEXTURE_3D, g.TEXTURE_MAG_FILTER, g.LINEAR);
       for (const p of [g.TEXTURE_WRAP_S, g.TEXTURE_WRAP_T, g.TEXTURE_WRAP_R]) g.texParameteri(g.TEXTURE_3D, p, g.REPEAT);
     }
+  }
+
+  /** the ray tracer's noise, drawn on the card */
+  private makeBillow(g: WebGL2RenderingContext) {
+    const t = g.createTexture()!, n = BILLOW_N;
+    g.activeTexture(g.TEXTURE0);
+    g.bindTexture(g.TEXTURE_3D, t);
+    g.texStorage3D(g.TEXTURE_3D, Math.log2(n) + 1, g.RGBA8, n, n, n);
+    const prog = compile(g, QUAD_VS, BILLOW_FS), fb = g.createFramebuffer()!;
+    g.bindFramebuffer(g.FRAMEBUFFER, fb);
+    g.viewport(0, 0, n, n);
+    for (const c of [g.DEPTH_TEST, g.STENCIL_TEST, g.CULL_FACE, g.SCISSOR_TEST, g.BLEND]) g.disable(c);
+    g.colorMask(true, true, true, true);
+    g.useProgram(prog);
+    g.bindVertexArray(this.vao!);
+    const z = g.getUniformLocation(prog, 'u_z');
+    for (let k = 0; k < n; k++) {
+      g.framebufferTextureLayer(g.FRAMEBUFFER, g.COLOR_ATTACHMENT0, t, 0, k);
+      g.uniform1f(z, k + 0.5);
+      g.drawArrays(g.TRIANGLE_STRIP, 0, 4);
+    }
+    g.bindVertexArray(null);
+    g.deleteFramebuffer(fb);
+    g.deleteProgram(prog);
+    g.generateMipmap(g.TEXTURE_3D);
+    g.texParameteri(g.TEXTURE_3D, g.TEXTURE_MIN_FILTER, g.LINEAR_MIPMAP_LINEAR);
+    g.texParameteri(g.TEXTURE_3D, g.TEXTURE_MAG_FILTER, g.LINEAR);
+    this.fixed.billow = t;
   }
 
   private ensureTarget(w: number, h: number) {
@@ -1024,6 +1536,13 @@ export class VolumeLayer implements CustomLayerInterface {
     if (!this.fbo) this.fbo = g.createFramebuffer()!;
     g.bindFramebuffer(g.FRAMEBUFFER, this.fbo);
     g.framebufferTexture2D(g.FRAMEBUFFER, g.COLOR_ATTACHMENT0, g.TEXTURE_2D, this.fboTex, 0);
+    if (this.histFloat) {
+      if (!this.distTex) this.distTex = g.createTexture()!;
+      g.bindTexture(g.TEXTURE_2D, this.distTex);
+      g.texImage2D(g.TEXTURE_2D, 0, g.RG16F, w, h, 0, g.RG, g.HALF_FLOAT, null);
+      this.params(g, g.TEXTURE_2D, g.LINEAR);
+      g.framebufferTexture2D(g.FRAMEBUFFER, g.COLOR_ATTACHMENT1, g.TEXTURE_2D, this.distTex, 0);
+    }
     this.fboSize = [w, h];
     this.lastKey = '';
   }
@@ -1032,11 +1551,12 @@ export class VolumeLayer implements CustomLayerInterface {
 
   render(gl: WebGLRenderingContext | WebGL2RenderingContext, args: CustomRenderMethodInput): void {
     const g = gl as WebGL2RenderingContext;
-    if (!this.visible || !this.slots.length || !this.style || !this.comp || !this.vao) return;
-    const s0 = this.slots[0].src;
-    const cart = s0.kind === 'cart';
+    const hold = this.hold;
+    if (!this.visible || (!hold && !this.slots.length) || !this.style || !this.comp || !this.vao) return;
+    const s0 = hold?.site ?? this.slots[0].src;
+    const cart = !hold && this.slots[0].src.kind === 'cart';
     // both slots must be the same kind; otherwise draw only the first
-    const slots = this.slots.length > 1 && this.slots[1].src.kind === s0.kind ? this.slots : [this.slots[0]];
+    const slots = this.slots.length > 1 && this.slots[1].src.kind === this.slots[0].src.kind ? this.slots : this.slots.slice(0, 1);
     const two = slots.length > 1;
     // On the globe (zoomed out) a storm volume is a few pixels tall: the ray march works
     // in a flat local frame, so it waits for the flat map (zoom ≥ 6.5)
@@ -1050,32 +1570,65 @@ export class VolumeLayer implements CustomLayerInterface {
     const P = mul(gv.flat, model);
     const inv = invert(P);
     if (!inv) return;
+    this.seen = { inv, lat: s0.lat, lon: s0.lon };
 
     const prevFb = g.getParameter(g.FRAMEBUFFER_BINDING) as WebGLFramebuffer | null;
     const vp = g.getParameter(g.VIEWPORT) as Int32Array;
+    if (hold) {
+      hold.view = { inv, w: vp[2], h: vp[3] };
+      if (hold.tex) this.composite(g, prevFb, vp, hold.tex, false);
+      return;
+    }
     // quality is relative to CSS pixels so retina screens don't pay 4× for it;
     // while the camera moves, drop resolution (the idle frame after moveend is full quality)
     const moving = this.map?.isMoving() ?? false;
-    const q = moving ? Math.min(this.quality, 0.35) : this.quality;
-    const scale = Math.min(1, q / (this.map?.getPixelRatio() || window.devicePixelRatio || 1));
+    const q = (moving ? Math.min(this.quality, this.moving) : this.quality) * (cart ? this.ease : 1);
+    const dpr = this.map?.getPixelRatio() || window.devicePixelRatio || 1;
+    const scale = Math.min(1, q / dpr);
     const w = Math.max(1, Math.round(vp[2] * scale));
     const h = Math.max(1, Math.round(vp[3] * scale));
     this.ensureTarget(w, h);
 
     // Re-march only when something that affects the picture changed.
-    let key = `${this.version}|${w}x${h}|${this.exaggeration}|${this.map?.getTerrain()?.exaggeration ?? 0}|${this.shadows}|${this.mode}|${this.lighting}|${this.maxSteps}|${this.minStep}`;
+    const opts = `${s0.lat},${s0.lon}|${this.exaggeration}|${this.map?.getTerrain()?.exaggeration ?? 0}|${this.shadows}|${this.mode}|${this.lighting}|${this.maxSteps}|${this.minStep}|${this.detail}`;
+    let key = `${this.version}|${w}x${h}|${opts}`;
     for (let i = 0; i < 16; i++) key += '|' + inv[i].toPrecision(9);
+    const lit = cart && this.bounce && this.histFloat;
+    if (!lit) this.dropLight();
     if (key !== this.lastKey) {
-      this.march(g, slots, cart, two, inv, w, h);
+      const off = cart ? OFFSETS[this.marches % OFFSETS.length] : [0, 0];
+      this.march(g, slots, cart, two, inv, w, h, off, Math.min(1, scale / Math.min(1, this.quality / dpr)));
+      this.shown = this.fboTex;
+      if (cart) {
+        // the average keeps its size while a moving camera lowers the march's
+        const fine = Math.min(1, (this.quality / dpr) * 2);
+        this.average(g, { opts, P, inv }, w, h, Math.max(1, Math.round(vp[2] * fine)), Math.max(1, Math.round(vp[3] * fine)), off);
+      } else this.histN = 0;
+      if (lit) this.gather(g, prevFb, vp, s0, P, inv);
       this.lastKey = key;
       this.marches++;
     }
 
-    // composite. Every piece of state it depends on is set here: inheriting MapLibre's
-    // (depth test against the terrain, stencil, culling) on frames that skip the march
-    // but not on frames that run it made the picture alternate, e.g. a flickering
-    // horizon while clouds animate.
-    g.bindFramebuffer(g.FRAMEBUFFER, prevFb);
+    const pond = lit ? this.water() : null;
+    if (pond?.water) {
+      this.reflect(g, slots, two, pond as { water: WebGLTexture; solid?: WebGLTexture }, vp, P, inv);
+      this.composite(g, prevFb, vp, this.mirrorLight!.t[0].tex, false);
+    }
+    if (lit && this.giLight) this.composite(g, prevFb, vp, this.shown!, cart, 2);
+    this.composite(g, prevFb, vp, this.shown!, cart, lit && this.giLight ? 1 : 0);
+    if (cart && this.boltVerts && this.bolts) this.drawBolts(g, P, vp);
+    g.bindVertexArray(null);
+    g.activeTexture(g.TEXTURE0);
+  }
+
+  /**
+   * Put the volume's picture on the map. Every piece of state it depends on is set here:
+   * inheriting MapLibre's (depth test against the terrain, stencil, culling) on frames that
+   * skip the march but not on frames that run it made the picture alternate, e.g. a
+   * flickering horizon while clouds animate.
+   */
+  private composite(g: WebGL2RenderingContext, fb: WebGLFramebuffer | null, vp: Int32Array, tex: WebGLTexture, smooth: boolean, bounce = 0) {
+    g.bindFramebuffer(g.FRAMEBUFFER, fb);
     g.viewport(vp[0], vp[1], vp[2], vp[3]);
     g.disable(g.DEPTH_TEST);
     g.disable(g.STENCIL_TEST);
@@ -1083,18 +1636,153 @@ export class VolumeLayer implements CustomLayerInterface {
     g.disable(g.SCISSOR_TEST);
     g.depthMask(false);
     g.colorMask(true, true, true, true);
-    g.useProgram(this.comp);
+    g.useProgram(this.comp!);
     g.activeTexture(g.TEXTURE0);
-    g.bindTexture(g.TEXTURE_2D, this.fboTex!);
+    g.bindTexture(g.TEXTURE_2D, tex);
     g.uniform1i(this.cloc.u_tex, 0);
+    g.uniform1i(this.cloc.u_smooth, smooth ? 1 : 0);
+    g.uniform1i(this.cloc.u_gi, 1);
+    g.uniform1i(this.cloc.u_bounce, bounce);
+    g.activeTexture(g.TEXTURE1);
+    g.bindTexture(g.TEXTURE_2D, bounce ? this.giLight!.t[0].tex : null);
+    g.activeTexture(g.TEXTURE0);
     g.uniform1f(this.cloc.u_opacity, this.opacity);
     g.enable(g.BLEND);
-    g.blendFunc(g.ONE, g.ONE_MINUS_SRC_ALPHA);
-    g.bindVertexArray(this.vao);
+    // (light on the map: as much of it as the map's own colour sends back)
+    if (bounce === 2) g.blendFunc(g.DST_COLOR, g.ONE);
+    else g.blendFunc(g.ONE, g.ONE_MINUS_SRC_ALPHA);
+    g.bindVertexArray(this.vao!);
     g.drawArrays(g.TRIANGLE_STRIP, 0, 4);
-    if (cart && this.boltVerts && this.bolts) this.drawBolts(g, P, vp);
     g.bindVertexArray(null);
+    g.blendFunc(g.ONE, g.ONE_MINUS_SRC_ALPHA);
+  }
+
+  // --- light between the clouds, the ground and the water (Ultra) ---------------
+
+  private giProg?: { prog: WebGLProgram; loc: Map<string, WebGLUniformLocation | null> };
+  private giLight?: Light;
+  private mirrorLight?: Light;
+  private mapTex?: { tex: WebGLTexture; w: number; h: number };
+
+  private dropLight() {
+    const g = this.gl;
+    if (g)
+      for (const l of [this.giLight, this.mirrorLight])
+        for (const t of l?.t ?? []) {
+          g.deleteTexture(t.tex);
+          g.deleteFramebuffer(t.fb);
+        }
+    if (g && this.mapTex) g.deleteTexture(this.mapTex.tex);
+    this.giLight = this.mirrorLight = this.mapTex = undefined;
+  }
+
+  /** a pair of targets for a running average of w×h, ready to draw the next into */
+  private light(g: WebGL2RenderingContext, l: Light | undefined, w: number, h: number): Light {
+    if (!l || l.w !== w || l.h !== h) {
+      const t = l?.t ?? [0, 1].map(() => ({ tex: g.createTexture()!, fb: g.createFramebuffer()! }));
+      g.activeTexture(g.TEXTURE0);
+      for (const x of t) {
+        g.bindTexture(g.TEXTURE_2D, x.tex);
+        g.texImage2D(g.TEXTURE_2D, 0, g.RGBA16F, w, h, 0, g.RGBA, g.HALF_FLOAT, null);
+        this.params(g, g.TEXTURE_2D, g.LINEAR);
+        g.bindFramebuffer(g.FRAMEBUFFER, x.fb);
+        g.framebufferTexture2D(g.FRAMEBUFFER, g.COLOR_ATTACHMENT0, g.TEXTURE_2D, x.tex, 0);
+      }
+      l = { t, w, h, n: 0, seed: l?.seed ?? 0 };
+    }
+    if (!this.histN) l.n = 0;
+    return l;
+  }
+
+  /** draw one more picture into a running average */
+  private lightPass(g: WebGL2RenderingContext, l: Light, L: (n: string) => WebGLUniformLocation | null, unit: number, P: Float64Array, inv: Float64Array) {
+    const moved = !!l.P && l.P.some((v, i) => v !== P[i]);
+    [this.shown!, this.distTex!, l.t[0].tex].forEach((t, i) => {
+      g.activeTexture(g.TEXTURE0 + unit + i);
+      g.bindTexture(g.TEXTURE_2D, t);
+      g.uniform1i(L(['u_shown', 'u_distT', 'u_last'][i]), unit + i);
+    });
+    g.uniformMatrix4fv(L('u_P'), false, new Float32Array(P));
+    g.uniformMatrix4fv(L('u_prevP'), false, new Float32Array(l.P ?? P));
+    g.uniformMatrix4fv(L('u_invP'), false, new Float32Array(inv));
+    g.uniform2f(L('u_viewport'), l.w, l.h);
+    g.uniform1f(L('u_seed'), l.seed++ % 1024);
+    g.uniform1f(L('u_mix'), Math.max(1 / (l.n + 1), moved ? 0.16 : this.flashN ? 0.4 : 0.06));
+    g.bindFramebuffer(g.FRAMEBUFFER, l.t[1].fb);
+    g.viewport(0, 0, l.w, l.h);
+    for (const c of [g.DEPTH_TEST, g.STENCIL_TEST, g.CULL_FACE, g.SCISSOR_TEST, g.BLEND]) g.disable(c);
+    g.colorMask(true, true, true, true);
+    g.bindVertexArray(this.vao!);
+    g.drawArrays(g.TRIANGLE_STRIP, 0, 4);
+    g.bindVertexArray(null);
+    l.t.reverse();
+    l.P = P;
+    l.n++;
+  }
+
+  /** The light things on screen throw on each other. */
+  private gather(g: WebGL2RenderingContext, fb: WebGLFramebuffer | null, vp: Int32Array, site: SiteInfo, P: Float64Array, inv: Float64Array) {
+    // the map as drawn so far
+    if (this.mapTex?.w !== vp[2] || this.mapTex.h !== vp[3]) {
+      const tex = this.mapTex?.tex ?? g.createTexture()!;
+      g.activeTexture(g.TEXTURE0);
+      g.bindTexture(g.TEXTURE_2D, tex);
+      g.texImage2D(g.TEXTURE_2D, 0, g.RGBA8, vp[2], vp[3], 0, g.RGBA, g.UNSIGNED_BYTE, null);
+      this.params(g, g.TEXTURE_2D, g.LINEAR);
+      this.mapTex = { tex, w: vp[2], h: vp[3] };
+    }
+    g.bindFramebuffer(g.FRAMEBUFFER, fb);
     g.activeTexture(g.TEXTURE0);
+    g.bindTexture(g.TEXTURE_2D, this.mapTex.tex);
+    g.copyTexSubImage2D(g.TEXTURE_2D, 0, 0, 0, vp[0], vp[1], vp[2], vp[3]);
+
+    const s = Math.min(1, 900 / Math.max(vp[2], vp[3])); // (it's soft light: this many pixels show all of it)
+    const l = (this.giLight = this.light(g, this.giLight, Math.max(1, Math.round(vp[2] * s)), Math.max(1, Math.round(vp[3] * s))));
+    const { prog, loc } = (this.giProg ??= { prog: compile(g, QUAD_VS, GI_FS), loc: new Map() });
+    g.useProgram(prog);
+    const L = (n: string) => {
+      if (!loc.has(n)) loc.set(n, g.getUniformLocation(prog, n));
+      return loc.get(n)!;
+    };
+    g.activeTexture(g.TEXTURE0);
+    g.bindTexture(g.TEXTURE_2D, this.mapTex.tex);
+    g.uniform1i(L('u_map'), 0);
+    g.uniform1f(L('u_ground'), this.groundKm(site));
+    g.uniform1f(L('u_exag'), this.exaggeration);
+    this.lightPass(g, l, L, 1, P, inv);
+  }
+
+  /** The clouds in the water. */
+  private reflect(g: WebGL2RenderingContext, slots: Slot[], two: boolean, pond: { water: WebGLTexture; solid?: WebGLTexture }, vp: Int32Array, P: Float64Array, inv: Float64Array) {
+    const s = Math.min(1, 1400 / Math.max(vp[2], vp[3]));
+    const l = (this.mirrorLight = this.light(g, this.mirrorLight, Math.max(1, Math.round(vp[2] * s)), Math.max(1, Math.round(vp[3] * s))));
+    const { L, unit } = this.setup(g, slots, true, two, inv, l.w, l.h, [0, 0], 1, true);
+    [pond.water, pond.solid ?? pond.water].forEach((t, i) => {
+      g.activeTexture(g.TEXTURE0 + unit + i);
+      g.bindTexture(g.TEXTURE_2D, t);
+      g.uniform1i(L(['u_surf', 'u_solid'][i]), unit + i);
+    });
+    g.uniform1i(L('u_hasSolid'), pond.solid ? 1 : 0);
+    this.lightPass(g, l, L, unit + 2, P, inv);
+  }
+
+  /** Note what the last march cost the graphics card, and settle the next ones' resolution by it. */
+  private pace(g: WebGL2RenderingContext) {
+    if (!this.budget) {
+      this.ease = 1;
+      return;
+    }
+    const t = (this.timer ??= { ext: g.getExtension('EXT_disjoint_timer_query_webgl2'), q: null, mp: 0 });
+    if (!t.ext || !t.q || !g.getQueryParameter(t.q, g.QUERY_RESULT_AVAILABLE)) return;
+    const ms = g.getQueryParameter(t.q, g.QUERY_RESULT) / 1e6;
+    g.deleteQuery(t.q);
+    t.q = null;
+    if (g.getParameter(t.ext.GPU_DISJOINT_EXT) || t.mp < 0.02) return;
+    this.cost = this.cost ? this.cost * 0.8 + (ms / t.mp) * 0.2 : ms / t.mp;
+    const c = g.canvas, dpr = this.map?.getPixelRatio() || 1, full = ((c.width * c.height) / 1e6) * Math.min(1, this.quality / dpr) ** 2;
+    const want = Math.max(0.45, Math.min(1, Math.sqrt(this.budget / (this.cost * full))));
+    // (in steps, and only for a real difference: each change is a new set of targets)
+    if (Math.abs(want - this.ease) > 0.12 || (want === 1 && this.ease < 1)) this.ease = Math.round(want * 20) / 20;
   }
 
   private drawBolts(g: WebGL2RenderingContext, P: ArrayLike<number>, vp: Int32Array) {
@@ -1125,7 +1813,7 @@ export class VolumeLayer implements CustomLayerInterface {
     g.uniform2f(L.u_vp, vp[2] / 2, vp[3] / 2);
     g.uniform4f(L.u_vpRect, vp[0], vp[1], vp[2], vp[3]);
     g.activeTexture(g.TEXTURE0);
-    g.bindTexture(g.TEXTURE_2D, this.fboTex!);
+    g.bindTexture(g.TEXTURE_2D, this.shown!);
     g.uniform1i(L.u_vol, 0);
     g.blendFunc(g.ONE, g.ONE);
     const dpr = this.map?.getPixelRatio() || window.devicePixelRatio || 1;
@@ -1139,13 +1827,72 @@ export class VolumeLayer implements CustomLayerInterface {
     g.blendFunc(g.ONE, g.ONE_MINUS_SRC_ALPHA);
   }
 
-  private march(g: WebGL2RenderingContext, slots: Slot[], cart: boolean, two: boolean, inv: Float64Array, w: number, h: number) {
-    const s0 = slots[0].src;
-    const R = Math.max(...slots.map((s) => (s.src.kind === 'cart' ? s.src.rKm : s.src.R)));
-    const top = Math.max(...slots.map((s) => (s.src.kind === 'cart' ? s.src.nz * s.src.dz : s.src.top)));
-    this.uploadFixed(s0, R);
+  /** Average the march just made into the ones before it. */
+  private average(g: WebGL2RenderingContext, view: { opts: string; P: Float64Array; inv: Float64Array }, w: number, h: number, W: number, H: number, off: readonly number[]) {
+    if (this.histSize[0] !== W || this.histSize[1] !== H) {
+      for (let i = 0; i < 2; i++) {
+        const t = (this.hist[i] ??= { tex: g.createTexture()!, fb: g.createFramebuffer()! });
+        g.activeTexture(g.TEXTURE0);
+        g.bindTexture(g.TEXTURE_2D, t.tex);
+        if (this.histFloat) g.texImage2D(g.TEXTURE_2D, 0, g.RGBA16F, W, H, 0, g.RGBA, g.HALF_FLOAT, null);
+        else g.texImage2D(g.TEXTURE_2D, 0, g.RGBA8, W, H, 0, g.RGBA, g.UNSIGNED_BYTE, null);
+        this.params(g, g.TEXTURE_2D, g.LINEAR);
+        g.bindFramebuffer(g.FRAMEBUFFER, t.fb);
+        g.framebufferTexture2D(g.FRAMEBUFFER, g.COLOR_ATTACHMENT0, g.TEXTURE_2D, t.tex, 0);
+      }
+      this.histSize = [W, H];
+      this.histN = 0;
+    }
+    if (view.opts !== this.histOpts) this.histN = 0;
+    this.histOpts = view.opts;
+    const prevP = this.histP;
+    const moved = !!prevP && prevP.some((v, i) => v !== view.P[i]);
+    this.histP = view.P;
+    if (moved && !this.histFloat) this.histN = 0; // (no distances to follow the clouds by)
+    // storms carried along (playback): the further they moved since the last march, the
+    // less of the average is kept. Lightning is too quick to average much.
+    const dt = this.slots[0].dtMin;
+    const carried = Math.abs(dt - this.histDt);
+    this.histDt = dt;
+    const flash = this.flashN > 0;
+    const flashed = flash || this.histFlash;
+    this.histFlash = flash;
+    const loose = moved || flashed || this.histNew || carried > 0.02;
+    this.histNew = false;
+    if (loose) this.histN = Math.min(this.histN, 6);
+    const share = Math.max(1 / (this.histN + 1), moved ? 0.1 : 0.06, Math.min(0.3, carried * 8), flashed ? 0.6 : 0);
+    const to = this.hist[1];
+    g.bindFramebuffer(g.FRAMEBUFFER, to.fb);
+    g.viewport(0, 0, W, H);
+    g.disable(g.SCISSOR_TEST);
+    g.useProgram(this.resolve!);
+    [this.fboTex!, this.hist[0].tex, this.distTex ?? this.fboTex!].forEach((t, i) => {
+      g.activeTexture(g.TEXTURE0 + i);
+      g.bindTexture(g.TEXTURE_2D, t);
+    });
+    g.uniform1i(this.rloc.u_cur, 0);
+    g.uniform1i(this.rloc.u_hist, 1);
+    g.uniform1i(this.rloc.u_dist, 2);
+    g.uniform2f(this.rloc.u_shift, off[0] / w, off[1] / h);
+    g.uniform1f(this.rloc.u_mix, share);
+    g.uniform1i(this.rloc.u_moved, moved ? 1 : 0);
+    g.uniform1i(this.rloc.u_loose, loose ? 1 : 0);
+    g.uniformMatrix4fv(this.rloc.u_invP, false, new Float32Array(view.inv));
+    g.uniformMatrix4fv(this.rloc.u_prevP, false, new Float32Array(prevP ?? view.P));
+    g.bindVertexArray(this.vao!);
+    g.drawArrays(g.TRIANGLE_STRIP, 0, 4);
+    g.bindVertexArray(null);
+    this.hist.reverse();
+    this.histN++;
+    this.shown = to.tex;
+  }
+
+  private march(g: WebGL2RenderingContext, slots: Slot[], cart: boolean, two: boolean, inv: Float64Array, w: number, h: number, off: readonly number[], pix: number) {
+    this.pace(g);
+    if (cart && this.detail && !this.fixed.billow) this.makeBillow(g);
 
     g.bindFramebuffer(g.FRAMEBUFFER, this.fbo!);
+    g.drawBuffers(cart && this.distTex ? [g.COLOR_ATTACHMENT0, g.COLOR_ATTACHMENT1] : [g.COLOR_ATTACHMENT0]);
     g.viewport(0, 0, w, h);
     g.clearColor(0, 0, 0, 0);
     g.clear(g.COLOR_BUFFER_BIT);
@@ -1154,7 +1901,27 @@ export class VolumeLayer implements CustomLayerInterface {
     g.disable(g.CULL_FACE);
     g.disable(g.BLEND);
 
-    const { prog, loc } = this.program(cart, two);
+    this.setup(g, slots, cart, two, inv, w, h, off, pix);
+    const t = this.timer;
+    const timed = cart && this.budget && t?.ext && !t.q;
+    if (timed) {
+      t.q = g.createQuery();
+      t.mp = (w * h) / 1e6;
+      g.beginQuery(t.ext!.TIME_ELAPSED_EXT, t.q!);
+    }
+    g.bindVertexArray(this.vao!);
+    g.drawArrays(g.TRIANGLE_STRIP, 0, 4);
+    g.bindVertexArray(null);
+    if (timed) g.endQuery(t.ext!.TIME_ELAPSED_EXT);
+  }
+
+  /** The march's program and everything it reads; returns where the next texture can go. */
+  private setup(g: WebGL2RenderingContext, slots: Slot[], cart: boolean, two: boolean, inv: Float64Array, w: number, h: number, off: readonly number[], pix: number, ssr = false) {
+    const s0 = slots[0].src;
+    const R = Math.max(...slots.map((s) => (s.src.kind === 'cart' ? s.src.rKm : s.src.R)));
+    const top = Math.max(...slots.map((s) => (s.src.kind === 'cart' ? s.src.nz * s.src.dz : s.src.top)));
+    this.uploadFixed(s0, R);
+    const { prog, loc } = this.program(cart, two, ssr);
     g.useProgram(prog);
     const L = (n: string) => {
       if (!loc.has(n)) loc.set(n, g.getUniformLocation(prog, n));
@@ -1163,6 +1930,11 @@ export class VolumeLayer implements CustomLayerInterface {
     const style = this.style!;
     g.uniformMatrix4fv(L('u_invP'), false, new Float32Array(inv));
     g.uniform2f(L('u_viewport'), w, h);
+    g.uniform2f(L('u_off'), off[0], off[1]);
+    if (cart) {
+      g.uniform1f(L('u_frame'), this.marches % 1024);
+      g.uniform1f(L('u_pix'), pix);
+    }
     g.uniform1f(L('u_R'), R);
     g.uniform1f(L('u_top'), top);
     g.uniform1f(L('u_density'), style.density);
@@ -1171,7 +1943,7 @@ export class VolumeLayer implements CustomLayerInterface {
     g.uniform1i(L('u_mode'), this.mode === 'surface' ? 1 : 0);
     g.uniform2f(L('u_iso'), style.iso[0], style.iso[1]);
     g.uniform1f(L('u_maxSteps'), this.maxSteps);
-    g.uniform1f(L('u_minStep'), cart ? Math.max(this.minStep, 0.25) : this.minStep);
+    g.uniform1f(L('u_minStep'), cart ? (this.detail ? this.minStep : Math.max(this.minStep, 0.25)) : this.minStep);
     g.uniform1f(L('u_w'), this.w);
     const vis = cart ? [1, 255, 999, -1] : this.vis;
     g.uniform4f(L('u_vis'), vis[0], vis[1], vis[2], vis[3]);
@@ -1213,6 +1985,9 @@ export class VolumeLayer implements CustomLayerInterface {
       bind(g.TEXTURE_3D, this.fixed.noise!, 'u_noise');
       g.uniform1f(L('u_base'), src.antKm + (style.baseKm ?? 1.2));
       g.uniform1f(L('u_time'), this.animTime);
+      const by = this.drift ?? this.carried;
+      g.uniform3f(L('u_drift'), by[0], by[1], this.drift ? 1 : 0);
+      if (this.detail && !ssr) bind(g.TEXTURE_3D, this.fixed.billow!, 'u_billow');
       g.uniform1i(L('u_nFlash'), this.flashN);
       if (this.flashN) {
         g.uniform4fv(L('u_flash'), this.flashData);
@@ -1231,10 +2006,9 @@ export class VolumeLayer implements CustomLayerInterface {
       bind(g.TEXTURE_2D, this.fixed.warp!, 'u_warp');
     }
 
-    g.bindVertexArray(this.vao!);
-    g.drawArrays(g.TRIANGLE_STRIP, 0, 4);
-    g.bindVertexArray(null);
+    return { L, unit };
   }
+
 
   private setClipUniform(g: WebGL2RenderingContext, loc: WebGLUniformLocation | null, inv: Float64Array, site: SiteInfo) {
     if (!this.clipLine) {

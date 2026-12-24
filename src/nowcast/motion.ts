@@ -124,7 +124,7 @@ export function median(xs: number[]): number {
 }
 
 /** Dense motion field (fine-grid cells per minute) from sparse vectors. */
-export function denseField(vecs: { x: number; y: number; u: number; v: number; w: number }[], n: number, coarse: number) {
+export function denseField(vecs: { x: number; y: number; u: number; v: number; w: number }[], n: number, coarse: number, reach = n / coarse / 6) {
   const U = new Float32Array(n * n);
   const V = new Float32Array(n * n);
   const mu = median(vecs.map((v) => v.u));
@@ -132,7 +132,7 @@ export function denseField(vecs: { x: number; y: number; u: number; v: number; w
   const m = n / coarse;
   const cu = new Float32Array(m * m);
   const cv = new Float32Array(m * m);
-  const L = m / 6; // influence length (coarse cells)
+  const L = reach; // influence length (coarse cells)
   for (let j = 0; j < m; j++)
     for (let i = 0; i < m; i++) {
       // Gaussian-weighted average plus a weak prior toward the domain median

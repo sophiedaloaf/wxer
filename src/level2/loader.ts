@@ -3,7 +3,7 @@
 
 import { assembleVolume, type RadialPack, type Volume } from './parse.ts';
 
-const BUCKET = 'https://unidata-nexrad-level2.s3.amazonaws.com';
+export const BUCKET = 'https://unidata-nexrad-level2.s3.amazonaws.com';
 
 export interface VolumeKey {
   key: string;
@@ -94,7 +94,7 @@ export class Level2Loader {
   }
 
   /** Decode one record on the least busy worker. */
-  private decodeRecord(rec: ArrayBuffer): Promise<RadialPack> {
+  decodeRecord(rec: ArrayBuffer): Promise<RadialPack> {
     const workers = this.pool();
     let w = 0;
     for (let i = 1; i < workers.length; i++) if (this.busy[i] < this.busy[w]) w = i;

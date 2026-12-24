@@ -18,8 +18,9 @@
 import type { VolumeLayer, VolumeSource, Slot, VolumeStyle } from '../render/VolumeLayer.ts';
 import type { Level2Loader, VolumeKey } from './loader.ts';
 import type { Moment, Volume } from './parse.ts';
-import type { Composite, MixResult, MotionField } from './prep.ts';
+import type { Composite, MixInput, MixResult, MotionField } from './prep.ts';
 import type { PrepClient } from './prepClient.ts';
+import type { PrepRequest } from './prep.worker.ts';
 
 export interface PlayerHooks {
   /** loading progress: null hides the bar */
@@ -89,8 +90,23 @@ export class VolumePlayer {
   field = 'ref';
   /** cloud base for the mix product (km above ground) */
   baseKm = 1.2;
+  /** reflectivity limits clouds are built from (±Infinity: none) */
+  dbz: [number, number] = [-Infinity, Infinity];
   smooth = true;
   active = false;
+  /** Ultra graphics: clouds also get a finer grid, shown in place of the first whenever the timeline isn't playing */
+  private hd = false;
+  private hdBusy = false;
+  /** how far the storms have carried the clouds' fine detail, km, and until when */
+  private carried = { t: NaN, x: 0, y: 0 };
+  /** a video is being made: times are asked for one by one (exportAt), not played */
+  private exporting = false;
+  /** …getting this many scans ready ahead of time */
+  private ahead = 2;
+  /** …with ray-traced clouds, from finer grids */
+  private fine = false;
+  /** how far the storms have travelled by the scan last exported from, km */
+  private odo: { t: number; x: number; y: number; m: MotionField | null } | null = null;
 
   // clock
   private target = 0;
@@ -214,6 +230,86 @@ export class VolumePlayer {
     }
   }
 
+  setDbz(lo: number, hi: number) {
+    if (lo === this.dbz[0] && hi === this.dbz[1]) return;
+    this.dbz = [lo, hi];
+    if (this.field === 'mix') {
+      this.pushed.id = '';
+      this.schedule();
+    }
+  }
+
+  setDetail(hd: boolean) {
+    if (hd === this.hd) return;
+    this.hd = hd;
+    if (!hd) for (const e of this.entries.values()) this.dropHd(e);
+    this.pushed.id = '';
+    this.schedule();
+  }
+
+  private dropHd(e: Entry) {
+    for (const k of [...e.srcs.keys()]) if (k.endsWith('@hd')) e.srcs.delete(k);
+  }
+
+  /** a scan's clouds, the finer ones if they're in */
+  private src(e: Entry, fk: string): VolumeSource {
+    return (!this.playing && !this.exporting && e.srcs.get(`${fk}@hd`)) || e.srcs.get(fk)!;
+  }
+
+  /** One at a time, the wanted scans' finer grids: seconds of work each, so only for a picture that stays. */
+  private refine(want: string[]) {
+    for (const e of this.entries.values()) if (!want.includes(e.key)) this.dropHd(e);
+    if (!this.hd || this.hdBusy || this.playing || this.field !== 'mix') return;
+    const fk = this.fieldKey(), key = `${fk}@hd`;
+    const e = want.map((k) => this.entries.get(k)).find((e) => e?.vol && e.base && e.srcs.has(fk) && !e.srcs.has(key));
+    if (!e) return;
+    this.hdBusy = true;
+    const how = this.mixHow();
+    const site = this.site;
+    // (playback lets go of the moments it doesn't show: read them again)
+    const raw = e.compacted ? this.loader.load(site, e.key, () => {}) : Promise.resolve(e.vol!);
+    let ok = false;
+    raw
+      .then((v) => this.prep.run<MixResult>(this.mixJob(e, v, e.base!, { ...how, hd: true })))
+      .then((res) => {
+        ok = true;
+        // (only if it's still what's asked for)
+        if (site !== this.site || fk !== this.fieldKey() || !this.hd || !this.wanted().includes(e.key)) return;
+        const v = e.vol!;
+        e.srcs.set(key, { kind: 'cart', lat: v.lat, lon: v.lon, antKm: v.antennaM / 1000, ...res });
+        this.pushed.id = '';
+      })
+      .catch((err: Error) => console.warn('finer clouds', err.message))
+      .finally(() => {
+        this.hdBusy = false;
+        if (ok) this.schedule();
+      });
+  }
+
+  private mixHow() {
+    return { baseKm: this.baseKm, minDbz: this.dbz[0], maxDbz: this.dbz[1], fine: this.fine };
+  }
+
+  private mixJob(e: Entry, v: Volume, b: Base, how: Pick<MixInput, 'fine' | 'hd' | 'baseKm' | 'minDbz' | 'maxDbz'>): PrepRequest {
+    return {
+      op: 'mix',
+      input: {
+        ref: b.ref,
+        refW: v.moments.REF!.width,
+        dopW: (v.moments.ZDR ?? v.moments.RHO)?.width ?? 0,
+        tilts: v.tilts,
+        antKm: v.antennaM / 1000,
+        site: { lat: v.lat, lon: v.lon },
+        maxRangeKm: v.maxRangeKm,
+        time: e.refTime,
+        topKm: b.top,
+        ...how,
+      },
+      zdrRaw: v.moments.ZDR?.data,
+      rhoRaw: v.moments.RHO?.data,
+    };
+  }
+
   setSmooth(on: boolean) {
     this.smooth = on;
     this.instant = true;
@@ -229,7 +325,7 @@ export class VolumePlayer {
   // ---------------------------------------------------------------------------
 
   private fieldKey() {
-    return this.field === 'mix' ? `mix@${this.baseKm.toFixed(2)}` : this.field;
+    return this.field === 'mix' ? `mix@${this.baseKm.toFixed(2)}@${this.dbz}${this.fine ? '@fine' : ''}` : this.field;
   }
 
   private displayTime(now = performance.now()) {
@@ -278,7 +374,7 @@ export class VolumePlayer {
   }
 
   private schedule() {
-    if (!this.active || !this.site) return;
+    if (!this.active || !this.site || this.exporting) return;
     const want = this.wanted();
     const now = performance.now();
     for (const k of want) {
@@ -332,6 +428,7 @@ export class VolumePlayer {
       this.load(e, k === want[0]);
     }
     for (const e of this.entries.values()) if (e.vol) this.prepare(e);
+    this.refine(want);
     // motion between consecutive wanted volumes (and the predecessor, for extrapolation)
     const idx = want.map((k) => this.list.findIndex((v) => v.key === k)).filter((i) => i >= 0);
     for (const i of idx) {
@@ -395,7 +492,7 @@ export class VolumePlayer {
       e.compacted = false;
       return;
     }
-    const base = this.baseKm;
+    const how = this.mixHow();
     const isPrimary = () => this.wanted()[0] === e.key;
     const p = this.ensureBase(e)
       .then(async (b) => {
@@ -404,25 +501,10 @@ export class VolumePlayer {
         const top = b.top + 1.5;
         if (field === 'mix') {
           if (isPrimary() && !e.srcs.size) this.hooks.progress(0.9, 'Building cloud volume');
-          const dop = v.moments.ZDR ?? v.moments.RHO;
-          const res = await this.prep.run<MixResult>({
-            op: 'mix',
-            input: {
-              ref: b.ref,
-              refW: v.moments.REF!.width,
-              dopW: dop?.width ?? 0,
-              tilts: v.tilts,
-              antKm: site.antKm,
-              site,
-              maxRangeKm: v.maxRangeKm,
-              time: e.refTime,
-              baseKm: base,
-              topKm: b.top,
-            },
-            zdrRaw: v.moments.ZDR?.data,
-            rhoRaw: v.moments.RHO?.data,
-          });
+          const res = await this.prep.run<MixResult>(this.mixJob(e, v, b, how));
           e.srcs.set(fk, { kind: 'cart', ...site, ...res });
+          // clouds built with earlier settings are ~50 MB each: once the current ones are in, let them go
+          if (fk === this.fieldKey()) for (const k of [...e.srcs.keys()]) if (k !== fk && k !== `${fk}@hd` && k.startsWith('mix@')) e.srcs.delete(k);
           return;
         }
         const moment: Moment = ({ ref: 'REF', vel: 'VEL', zdr: 'ZDR', cc: 'RHO' } as Record<string, Moment>)[field] ?? 'REF';
@@ -460,6 +542,7 @@ export class VolumePlayer {
         e.preparing.delete(fk);
         if (isPrimary()) this.hooks.progress(null);
         this.pushed.id = '';
+        if (this.active && !this.exporting) this.refine(this.wanted());
       });
     e.preparing.set(fk, p);
   }
@@ -490,7 +573,7 @@ export class VolumePlayer {
     if (this.motions.has(mk) || this.motionPending.has(mk)) return;
     const a = this.entries.get(ka);
     const b = this.entries.get(kb);
-    if (!a?.vol || !b?.vol) return;
+    if (!(a?.vol || a?.base) || !(b?.vol || b?.base)) return;
     const p = Promise.all([this.ensureBase(a), this.ensureBase(b)])
       .then(async ([ba, bb]) => {
         const dtMin = (b.refTime - a.refTime) / 60000;
@@ -524,10 +607,123 @@ export class VolumePlayer {
   }
 
   // ---------------------------------------------------------------------------
+  // export (src/export): the volumes for any instant, however long they take to get ready
+
+  /** `cpu`: scans to work on ahead of the one being drawn, each on its own processor core */
+  beginExport(fine: boolean, cpu = 2) {
+    this.ahead = cpu;
+    this.prep.resize(Math.max(2, cpu));
+    this.exporting = true;
+    this.fine = fine && this.field === 'mix';
+    this.odo = null;
+    // (one more try for scans that failed)
+    for (const e of [...this.entries.values()]) if (e.failed) this.entries.delete(e.key);
+  }
+
+  endExport() {
+    // (their raw data has been let go: the player loads what it wants again)
+    for (const [k, e] of this.entries) if (!e.vol || this.fine) this.entries.delete(k);
+    // (a fine grid's worker holds on to 300 MB: start afresh)
+    if (this.fine) this.prep.resize(0);
+    this.prep.resize(2);
+    this.exporting = this.fine = false;
+    this.lastSingle = null;
+    this.morph = null;
+    this.pairId = '';
+    this.pushed.id = '';
+    this.instant = true;
+    this.schedule();
+  }
+
+  /** What to draw for time T: one scan, or the two either side of it. null: no scan near it. */
+  async exportAt(T: number): Promise<{ slots: Slot[]; w: number; drift: [number, number] } | null> {
+    const L = this.list;
+    const fk = this.fieldKey();
+    let ia = Math.max(0, this.indexAt(T - 150000));
+    // (the two it takes, side by side; the rest wait until those are in)
+    for (let i = ia; i < ia + 2; i++) void this.need(L[i]);
+    let A = await this.need(L[ia]);
+    while ((!A || A.refTime > T) && ia > 0) A = (await this.need(L[--ia])) ?? A;
+    let ib = ia + 1;
+    let B = await this.need(L[ib]);
+    // (past a scan that couldn't be read, on to the next)
+    while (ib < L.length && (!B || B.refTime <= T)) {
+      if (B) (A = B), (ia = ib);
+      B = await this.need(L[++ib]);
+    }
+    if (A && A.refTime > T) (B = A), (A = null);
+    const near = (e: Entry | null) => !!e && Math.abs(e.refTime - T) < 30 * 60000;
+    if (!near(A) && !near(B)) return null;
+    // only these stay in memory, and the next few start loading
+    const next = L.slice(ib + 1, ib + 1 + this.ahead);
+    for (const [k, e] of this.entries) if (e !== A && e !== B && !next.some((v) => v.key === k) && !e.preparing.size) this.entries.delete(k);
+    for (const v of next) void this.need(v);
+
+    const pair = A && B && this.smooth;
+    let m: MotionField | null = null;
+    if (pair) {
+      this.motionFor(A!.key, B!.key);
+      await this.motionPending.get(`${A!.key}|${B!.key}`);
+      m = this.motions.get(`${A!.key}|${B!.key}`) ?? null;
+    }
+    const one = near(A) ? A! : B!;
+    if (!m && this.smooth && one === A) m = this.odo?.m ?? null; // (past the last scan: on as before)
+
+    // the clouds' fine detail rides along at the storms' mean motion
+    const t0 = one.refTime;
+    const go = (f: MotionField | null, min: number): [number, number] => {
+      const d = ((f?.meanKmh ?? 0) / 60) * min, a = ((f?.dirDeg ?? 0) * Math.PI) / 180;
+      return [d * Math.sin(a), d * Math.cos(a)];
+    };
+    const o = this.odo;
+    if (!o) this.odo = { t: t0, x: 0, y: 0, m };
+    else if (o.t !== t0) {
+      const [x, y] = go(o.m, (t0 - o.t) / 60000);
+      this.odo = { t: t0, x: o.x + x, y: o.y + y, m };
+    }
+    const [dx, dy] = go(m, (T - t0) / 60000);
+    const drift: [number, number] = [this.odo!.x + dx, this.odo!.y + dy];
+
+    const dt = (e: Entry) => Math.max(-MAX_DT_MIN, Math.min(MAX_DT_MIN, (T - e.refTime) / 60000));
+    const slot = (e: Entry): Slot => ({ src: e.srcs.get(fk)!, motion: m, dtMin: m ? dt(e) : 0 });
+    if (pair && m) return { slots: [slot(A!), slot(B!)], w: (T - A!.refTime) / (B!.refTime - A!.refTime), drift };
+    return { slots: [slot(one)], w: 0, drift };
+  }
+
+  /** a scan, loaded and prepared (null: there's none, or it can't be read) */
+  private async need(v: VolumeKey | undefined): Promise<Entry | null> {
+    if (!v) return null;
+    const fk = this.fieldKey();
+    let e = this.entries.get(v.key);
+    if (!e) {
+      e = { key: v.key, listTime: v.time, size: v.size, refTime: v.time + 150000, srcs: new Map(), preparing: new Map(), used: performance.now() };
+      this.entries.set(v.key, e);
+    }
+    for (let k = 0; k < 3 && !e.srcs.has(fk); k++) {
+      if (!e.vol) {
+        if (!e.loading) this.load(e, false);
+        await e.loading;
+        if (!e.vol) return null;
+      }
+      this.prepare(e);
+      await e.preparing.get(fk);
+    }
+    if (!e.srcs.has(fk)) return null;
+    // Fine grids run to 150 MB a scan, and the raw scan nearly as much: keep only what's
+    // still needed (the motion between scans comes from `base`).
+    if (this.fine) {
+      e.vol = undefined;
+      e.loading = undefined;
+      this.loader.forget(e.key);
+    }
+    return e;
+  }
+
+  // ---------------------------------------------------------------------------
   // per animation frame
 
   private frame() {
-    if (!this.active) return;
+    if (!this.active || this.exporting) return;
     const now = performance.now();
     const T = this.displayTime(now);
     const fk = this.fieldKey();
@@ -569,7 +765,7 @@ export class VolumePlayer {
       const want = this.wanted()[0];
       const exact = ready.find((r) => r.key === want);
       if (exact) e = exact;
-      slots = [{ src: e.srcs.get(fk)!, motion: null, dtMin: 0 }];
+      slots = [{ src: this.src(e, fk), motion: null, dtMin: 0 }];
       id = `s|${e.key}|${fk}`;
       primary = e;
       this.morph = null;
@@ -607,8 +803,8 @@ export class VolumePlayer {
         const ramp = this.pairAt ? Math.min(1, (now - this.pairAt) / 1000) : 1;
         w = raw * ramp;
         slots = [
-          { src: A.srcs.get(fk)!, motion: pairM, dtMin: dtOf(A) },
-          { src: B.srcs.get(fk)!, motion: pairM, dtMin: dtOf(B) },
+          { src: this.src(A, fk), motion: pairM, dtMin: dtOf(A) },
+          { src: this.src(B, fk), motion: pairM, dtMin: dtOf(B) },
         ];
         id = `p|${pid}|${fk}`;
         primary = w < 0.5 ? A : B;
@@ -631,7 +827,7 @@ export class VolumePlayer {
           };
         this.lastSingle = cfg;
         primary = cfg.e;
-        const slotOf = (e: Entry, m: MotionField | null): Slot => ({ src: e.srcs.get(fk)!, motion: m, dtMin: m ? dtOf(e) : 0 });
+        const slotOf = (e: Entry, m: MotionField | null): Slot => ({ src: this.src(e, fk), motion: m, dtMin: m ? dtOf(e) : 0 });
         const to = slotOf(cfg.e, cfg.m);
         const mo = this.morph;
         const relax = mo?.trend ? TREND_RELAX_MS : 0;
@@ -690,6 +886,14 @@ export class VolumePlayer {
     if (animate) {
       this.lastAnim = now;
       this.layer.setTime(now / 1000);
+    }
+    if (clouds) {
+      // the fine detail rides at the storms' mean motion, without a jump from scan to scan
+      const m = slots[0].motion, c = this.carried;
+      const km = m && !Number.isNaN(c.t) ? (m.meanKmh / 3600000) * (T - c.t) : 0;
+      const a = ((m?.dirDeg ?? 0) * Math.PI) / 180;
+      this.carried = { t: T, x: c.x + km * Math.sin(a), y: c.y + km * Math.cos(a) };
+      this.layer.carried = [this.carried.x, this.carried.y];
     }
     const maxSpeed = Math.max(0.05, ...slots.map((s) => (s.motion ? s.motion.meanKmh / 60 : 0))) * 1.6; // km/min
     const dtEps = clouds ? (animate ? 0 : Infinity) : (0.3 * this.kmPerPx) / maxSpeed;

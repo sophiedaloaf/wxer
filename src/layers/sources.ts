@@ -78,9 +78,11 @@ export async function hrrrRun(signal?: AbortSignal): Promise<HrrrRun> {
 
 export function hrrrFrame(init: number, minute: number): RasterFrame {
   const f = String(minute).padStart(4, '0');
+  // the run by name: "-0" (the latest) mixes tiles kept from the run before in with the new ones
+  const run = new Date(init).toISOString().replace(/\D/g, '').slice(0, 12);
   return {
     time: init + minute * 60000,
-    tiles: `https://mesonet.agron.iastate.edu/cache/tile.py/1.0.0/hrrr::REFD-F${f}-0/{z}/{x}/{y}.png`,
+    tiles: `https://mesonet.agron.iastate.edu/cache/tile.py/1.0.0/hrrr::REFD-F${f}-${run}/{z}/{x}/{y}.png`,
     key: `hrrr-${init}-${f}`,
   };
 }

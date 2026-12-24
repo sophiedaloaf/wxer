@@ -14,7 +14,8 @@
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600&display=swap" rel="stylesheet" />
-    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%23151515'/><ellipse cx='16' cy='16' rx='10' ry='6.5' transform='rotate(-30 16 16)' fill='none' stroke='white' stroke-width='3'/></svg>" />
+    <link rel="icon" type="image/png" href="/favicon.png" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
     <!-- Splash styles live inline: the screen must show before the app bundle (and
          style.css, which it imports) has downloaded. Colours match style.css: --bg,
          the .progress track and its white fill. -->
@@ -116,16 +117,14 @@
       </div>
 
       <div class="tb-right">
+        <!-- streamers who are live now (src/ui/streams.ts) -->
+        <div class="streams" id="streams"></div>
         <div class="search">
           <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5" /><path d="m16 16 4 4" /></svg>
           <input id="site-search" placeholder="Find a radar" autocomplete="off" spellcheck="false" />
           <kbd>/</kbd>
           <div id="search-results" class="search-results"></div>
         </div>
-        <button class="btn primary" id="btn-share">
-          <svg viewBox="0 0 24 24"><path d="M12 15V4M7.5 8.5 12 4l4.5 4.5M5 14v4.5A1.5 1.5 0 0 0 6.5 20h11a1.5 1.5 0 0 0 1.5-1.5V14" /></svg>
-          Share
-        </button>
       </div>
     </header>
 
@@ -145,6 +144,10 @@
       <button data-pane="volume" title="3D volume (V)">
         <svg viewBox="0 0 24 24"><path d="M7 18.5a4.5 4.5 0 0 1-.6-9 6 6 0 0 1 11.5 1.6A3.8 3.8 0 0 1 17 18.5z" /><path d="M9 21.5v-3M12 21.5v-3M15 21.5v-3" /></svg>
         <span class="count dotonly hidden" id="vol-dot"></span>
+      </button>
+      <button data-pane="feed" title="NWS posts">
+        <svg viewBox="0 0 24 24"><path d="M4 9.8v4.4a1 1 0 0 0 1 1h2.8L17 19.5v-15L7.8 8.8H5a1 1 0 0 0-1 1z" /><path d="M20 9.5v5M8 15.2V20" /></svg>
+        <span class="count dotonly hidden" id="feed-dot"></span>
       </button>
       <span class="rail-sep"></span>
       <button data-pane="help" title="Help & shortcuts">
@@ -171,21 +174,34 @@
               <span class="label">Opacity</span>
               <input type="range" id="opacity" min="0.2" max="1" step="0.05" value="0.9" />
             </div>
+            <div class="dbz" id="dbz" title="Reflectivity outside this range isn't drawn, on the map or in the 3D clouds">
+              <div class="dbz-head"><span class="label">Reflectivity range</span><button id="dbz-out" title="Show all">All</button></div>
+              <div class="dbz-slider">
+                <div class="dbz-track" id="dbz-track"></div>
+                <div class="dbz-cut lo" id="dbz-cut-lo"></div>
+                <div class="dbz-cut hi" id="dbz-cut-hi"></div>
+                <input type="range" id="dbz-lo" step="1" aria-label="Minimum dBZ" />
+                <input type="range" id="dbz-hi" step="1" aria-label="Maximum dBZ" />
+              </div>
+            </div>
             <div class="row">
               <span class="label">Basemap</span>
               <div class="mini-seg" id="basemap-seg">
                 <button data-v="satellite" class="active">Satellite</button>
-                <button data-v="light">Map</button>
+                <button data-v="gray">Gray</button>
+                <button data-v="dark">Dark</button>
+                <button data-v="light">Light</button>
               </div>
             </div>
-            <div class="row">
+            <div class="row" id="gfx-row">
               <span class="label" id="gfx-label" title="Graphics quality">Graphics</span>
               <div class="mini-seg" id="gfx-seg">
                 <button data-v="auto" class="active" title="Pick from this machine's GPU, then adapt to the frame rate">Auto</button>
+                <button data-v="ultra" title="Ultra: the most detailed storms, with reflections in water and bounced light (SSR and SSGI). For strong graphics cards">Ultra</button>
                 <button data-v="high">High</button>
-                <button data-v="balanced">Bal</button>
+                <button data-v="balanced" title="Balanced">Bal</button>
                 <button data-v="low" title="Lower render resolution, upscaled: for older or integrated GPUs">Low</button>
-                <button data-v="ultra" title="Ultra performance: every feature, at the least it can cost (1× resolution, 2D clouds when zoomed out)">Ultra</button>
+                <button data-v="perf" title="Performance: every feature, at the least it can cost (1× resolution, 2D clouds when zoomed out)">Perf</button>
               </div>
             </div>
             <label class="row check"><span class="label">3D terrain</span><input type="checkbox" id="t3d" /><span class="sw"></span></label>
@@ -290,7 +306,8 @@
                 <output id="vol-th-out">30 dBZ</output>
                 <button data-d="1"><svg viewBox="0 0 24 24"><path d="m10 7 5 5-5 5" /></svg></button>
               </div>
-              <input type="range" id="vol-th" min="0" max="60" step="5" value="30" hidden />
+              <!-- the clouds' base is set with the slider itself; the other products step it -->
+              <span class="slide-val hidden" id="vol-th-slide"><input type="range" id="vol-th" min="0" max="60" step="5" value="30" aria-labelledby="vol-th-label" /><output id="vol-base-out"></output></span>
             </div>
             <label class="row check" title="Advect each scan along the estimated storm motion: smooth interpolation between scans and a live projection until the next one arrives"><span class="label">Smooth motion</span><input type="checkbox" id="vol-smooth" checked /><span class="sw"></span></label>
             <label class="row check hidden" id="vol-shadows-row" title="Shadows the clouds cast on the ground, from the sun's position at scan time"><span class="label">Cloud shadows</span><input type="checkbox" id="vol-shadows" checked /><span class="sw"></span></label>
@@ -318,8 +335,9 @@
             <div class="row">
               <span class="label">Quality</span>
               <div class="mini-seg" id="vol-quality">
+                <button data-v="0" class="active" title="As the Graphics preset has it">Auto</button>
                 <button data-v="0.35">Fast</button>
-                <button data-v="0.5" class="active">Balanced</button>
+                <button data-v="0.5" title="Balanced">Bal</button>
                 <button data-v="1">Sharp</button>
               </div>
             </div>
@@ -328,6 +346,18 @@
               <button class="btn" id="vol-xs"><svg viewBox="0 0 24 24"><path d="M4 20 20 4" /><circle cx="4" cy="20" r="2" class="fill" /><circle cx="20" cy="4" r="2" class="fill" /></svg>Cross-section</button>
               <span class="vol-status" id="vol-status">Off</span>
             </div>
+          </div>
+        </section>
+      </div>
+      <div class="pane hidden" id="pane-feed">
+        <section class="node feed">
+          <div class="node-head"><span class="dot white"></span><span>NWS posts</span>
+            <button class="btn sq feed-refresh" type="button" title="Refresh" aria-label="Refresh"><svg viewBox="0 0 24 24"><path d="M19 12a7 7 0 1 1-2.2-5.1L19 9M19 4.5V9h-4.5" /></svg></button>
+          </div>
+          <div class="node-body">
+            <div class="mini-seg feed-tabs"><button type="button" data-v="national">National</button><button type="button" data-v="local">Local office</button></div>
+            <select class="feed-office hidden" aria-label="NWS office"></select>
+            <div class="feed-body"></div>
           </div>
         </section>
       </div>
@@ -369,7 +399,9 @@
       </div>
     </aside>
 
-    <!-- right tool column -->
+    <!-- the wrapper only lays them out on phones, where the two are one column -->
+    <div class="tool-stack">
+    <!-- map controls, bottom right -->
     <div class="tools">
       <div class="tool-group glass">
         <button class="btn sq" id="tool-zoom-in" title="Zoom in"><svg viewBox="0 0 24 24"><path d="M12 6v12M6 12h12" /></svg></button>
@@ -381,7 +413,9 @@
         <button class="btn sq" id="tool-probe" title="Value readout under the cursor (I)"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="6.5" /><path d="M12 2.5v4M12 17.5v4M2.5 12h4M17.5 12h4" /><circle cx="12" cy="12" r="1.3" class="fill" /></svg></button>
         <button class="btn sq" id="btn-nearest" title="Nearest radar to me"><svg viewBox="0 0 24 24"><path d="m4 11 16-7-7 16-2-7z" /></svg></button>
       </div>
-      <!-- quick layers: lit when on (the rest are in the layers panel) -->
+    </div>
+    <!-- under the rail: quick layers, lit when on (the rest are in the layers panel), and hide panels -->
+    <div class="quick">
       <div class="tool-group glass layer-tools" id="layer-tools">
         <button class="btn sq" data-k="sites" title="Radar sites"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="2" /><path d="M7.8 16.2a6 6 0 0 1 0-8.4M16.2 7.8a6 6 0 0 1 0 8.4M5 19a10 10 0 0 1 0-14M19 5a10 10 0 0 1 0 14" /></svg></button>
         <button class="btn sq" data-k="lightning" title="Lightning"><svg viewBox="0 0 24 24"><path d="M13.5 3 6 13.5h5.5L10.5 21 18 10.5h-5.5z" /></svg></button>
@@ -392,6 +426,7 @@
       <div class="tool-group glass">
         <button class="btn sq" id="tool-clean" title="Hide panels (H)"><svg viewBox="0 0 24 24"><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12Z" /><circle cx="12" cy="12" r="3" /></svg></button>
       </div>
+    </div>
     </div>
 
     <div id="xsec" class="xsec hidden">
@@ -405,7 +440,6 @@
     </div>
     <div id="inspector" class="inspector hidden"></div>
     <div id="toast" class="toast hidden"></div>
-    <div class="stats left" id="stats-left"></div>
 
     <!-- bottom: floating player, split into related islands -->
     <footer id="timeline" class="player-zone">
@@ -432,12 +466,12 @@
             <div class="tl-thumb" id="tl-thumb"></div>
           </div>
           <button id="btn-live" class="live active" title="Jump to live">Live</button>
-          <!-- phones: the options below show on hover on a desktop; here they need a button -->
-          <button id="btn-opts" class="pbtn opts-btn" title="History, speed and archive" aria-expanded="false"><svg viewBox="0 0 24 24"><circle cx="6" cy="12" r="1.4" class="fill" /><circle cx="12" cy="12" r="1.4" class="fill" /><circle cx="18" cy="12" r="1.4" class="fill" /></svg></button>
+          <button id="btn-opts" class="pbtn opts-btn" title="History, speed, archive and render" aria-label="Timeline options" aria-haspopup="true" aria-expanded="false" aria-controls="tl-opts"><svg viewBox="0 0 24 24"><circle cx="6" cy="12" r="1.4" class="fill" /><circle cx="12" cy="12" r="1.4" class="fill" /><circle cx="18" cy="12" r="1.4" class="fill" /></svg></button>
         </div>
-        <div class="player-opts glass">
-          <label class="opt" title="History length">
+        <div class="player-opts glass" id="tl-opts">
+          <div class="opt" title="How far back the timeline goes">
             <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8" /><path d="M12 8v4l2.5 2" /></svg>
+            <span>History</span>
             <select id="tl-range">
               <option value="0.5">30m</option>
               <option value="1" selected>1h</option>
@@ -445,24 +479,29 @@
               <option value="4">4h</option>
               <option value="8">8h</option>
             </select>
-          </label>
-          <label class="opt" title="Playback speed">
+          </div>
+          <div class="opt" title="Playback speed">
             <svg viewBox="0 0 24 24"><path d="M5 17a8 8 0 1 1 14 0" /><path d="m12 13 3.5-4" /></svg>
+            <span>Speed</span>
             <select id="tl-speed">
               <option value="3">0.5×</option>
               <option value="6" selected>1×</option>
               <option value="12">2×</option>
             </select>
-          </label>
+          </div>
           <label class="opt date" title="Browse the archive (your local time)">
             <svg viewBox="0 0 24 24"><rect x="4" y="5.5" width="16" height="14" rx="2.5" /><path d="M4 10h16M8.5 3.5v4M15.5 3.5v4" /></svg>
+            <span>Go to</span>
             <input type="datetime-local" id="tl-archive" />
           </label>
+          <div class="opts-sep"></div>
+          <button class="opt" id="btn-render" title="Save the timeline as a video or GIF"><svg viewBox="0 0 24 24"><rect x="3.5" y="6" width="12" height="12" rx="2.5" /><path d="m15.5 11 5-3v8l-5-3" /></svg><span>Render as video or GIF…</span></button>
         </div>
       </div>
     </footer>
+    <div id="legend" class="legend"></div>
     <div class="right-stack">
-      <div id="legend" class="legend glass"></div>
+      <div class="stats hidden" id="scan-card"></div>
       <div class="outlook-card glass hidden" id="outlook-card">
         <div class="olc-head">
           <button class="olc-arrow" id="olc-prev" title="Previous day"><svg viewBox="0 0 24 24"><path d="M14.5 6 8.5 12l6 6" /></svg></button>

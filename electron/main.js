@@ -6,10 +6,12 @@
 // file://, so absolute paths (/amtrak/…, /textures/…) resolve, localStorage persists,
 // and the page has a real origin for CORS. The scheme also stands in for the Vite proxy:
 // /adsb/* is forwarded to adsb.fi, whose API sends no CORS headers.
-import { app, BrowserWindow, ipcMain, net, protocol, shell, screen } from 'electron';
+import { app, BrowserWindow, ipcMain, net, protocol, session, shell, screen } from 'electron';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import fs from 'node:fs';
+import { liveStreams } from './streams.js';
+import { startStats, stopStats, readStats } from './stats.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const DIST = path.join(here, '..', 'dist');
@@ -58,6 +60,8 @@ function createWindow() {
     show: false,
     backgroundColor: '#121212',
     title: 'WXER',
+    // (the packaged app has the icon built in)
+    ...(app.isPackaged ? {} : { icon: path.join(here, '..', 'build', 'icon.png') }),
     ...(isMac
       ? { titleBarStyle: 'hiddenInset', trafficLightPosition: { x: 14, y: Math.round(BAR / 2 - 7) } }
       : { frame: false }),
@@ -129,6 +133,12 @@ ipcMain.handle('win:state', (e) => {
   return { maximized: !!w?.isMaximized(), fullscreen: !!w?.isFullScreen(), focused: !!w?.isFocused() };
 });
 
+// ---------- the render dialog's graphs ----------
+ipcMain.on('stats:start', startStats);
+ipcMain.on('stats:stop', stopStats);
+ipcMain.handle('stats:read', readStats);
+app.on('will-quit', stopStats);
+
 // ---------- app:// — the built app, plus the adsb.fi forward ----------
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -155,6 +165,7 @@ function serveApp() {
       h.set('access-control-allow-origin', '*');
       return new Response(r.body, { status: r.status, headers: h });
     }
+    if (url.pathname === '/streams.json') return Response.json(await liveStreams((u, o) => net.fetch(u, o)));
     let p = decodeURIComponent(url.pathname);
     if (p === '/' || p === '') p = '/index.html';
     const file = path.normalize(path.join(DIST, p));
@@ -171,8 +182,19 @@ function serveApp() {
   });
 }
 
+// YouTube's player refuses to run without a Referer, and Chromium sends none from app://
+// pages. YouTube asks desktop apps to send their app id as one.
+function identifyToYouTube() {
+  session.defaultSession.webRequest.onBeforeSendHeaders({ urls: ['https://www.youtube.com/embed/*'] }, (d, done) => {
+    done({ requestHeaders: { ...d.requestHeaders, Referer: 'https://app.wxer.radar/' } });
+  });
+}
+
 app.whenReady().then(() => {
-  if (!DEV_URL) serveApp();
+  if (!DEV_URL) {
+    serveApp();
+    identifyToYouTube();
+  }
   createWindow();
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();

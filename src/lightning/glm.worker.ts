@@ -7,6 +7,8 @@ export interface GlmRequest {
   buf: ArrayBuffer;
   /** [west, south, east, north]; flashes outside are dropped */
   bbox: [number, number, number, number];
+  /** the file's start (from its name), epoch ms */
+  start: number;
 }
 
 export interface GlmFlashes {
@@ -34,12 +36,27 @@ function baseTime(units: unknown): number {
   return Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]) + parseFloat(m[6]) * 1000;
 }
 
-function unpackTime(ds: { value: ArrayLike<number>; attrs: Record<string, unknown> }): Float64Array {
-  const a = ds.attrs;
+interface Dataset {
+  value: ArrayLike<number>;
+  attrs: Record<string, unknown>;
+}
+
+/** GLM's packing of the flash times, the same in every file since 2018 */
+const TIME_PACKING = { scale_factor: 0.00038147560553625226, add_offset: -5, _Unsigned: 'true' };
+
+/**
+ * A packed time variable → epoch ms. jsfive can't read the attributes of a variable
+ * with more than eight of them (HDF5 stores those apart), and in 2026 NOAA's first-event
+ * time grew a ninth. So: its own attributes, else its twin's (first and last event are
+ * packed alike), else the known packing from the file's start.
+ */
+function unpackTime(ds: Dataset, twin: Dataset, start: number): Float64Array {
+  const a = [ds.attrs, twin.attrs].find((x) => x.scale_factor !== undefined && x.units !== undefined) ?? TIME_PACKING;
   const scale = Number((a.scale_factor as number[] | number | undefined)?.toString().split(',')[0] ?? 1);
   const offset = Number((a.add_offset as number[] | number | undefined)?.toString().split(',')[0] ?? 0);
   const unsigned = String(a._Unsigned) === 'true';
-  const base = baseTime(a.units);
+  const own = baseTime((a as Record<string, unknown>).units);
+  const base = Number.isFinite(own) ? own : start;
   const v = ds.value;
   const out = new Float64Array(v.length);
   for (let i = 0; i < v.length; i++) {
@@ -50,14 +67,16 @@ function unpackTime(ds: { value: ArrayLike<number>; attrs: Record<string, unknow
 }
 
 self.onmessage = (ev: MessageEvent<GlmRequest>) => {
-  const { id, buf, bbox } = ev.data;
+  const { id, buf, bbox, start } = ev.data;
   try {
     const f = new hdf5.File(buf, 'glm.nc');
-    const get = (k: string) => f.get(k) as unknown as { value: ArrayLike<number>; attrs: Record<string, unknown> };
+    const get = (k: string) => f.get(k) as unknown as Dataset;
     const lat = get('flash_lat').value;
     const lon = get('flash_lon').value;
-    const t0 = unpackTime(get('flash_time_offset_of_first_event'));
-    const t1 = unpackTime(get('flash_time_offset_of_last_event'));
+    const first = get('flash_time_offset_of_first_event');
+    const last = get('flash_time_offset_of_last_event');
+    const t0 = unpackTime(first, last, start);
+    const t1 = unpackTime(last, first, start);
     const en = get('flash_energy').value;
     const ar = get('flash_area').value;
     const fid = get('flash_id').value;

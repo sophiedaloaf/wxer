@@ -143,7 +143,7 @@ export class OutlookLayer {
   start(): void {
     const map = this.map;
     map.on('click', FILL, (e) => {
-      if (!this.visible) return;
+      if (!this.visible || e.defaultPrevented) return;
       // the area drawn on top (the highest risk) under the click, not the broad one
       // beneath it
       const fs = e.features ?? [];

@@ -1,4 +1,5 @@
-import { defineConfig } from 'vite';
+import { defineConfig, type Connect, type Plugin } from 'vite';
+import { liveStreams } from './electron/streams.js';
 
 // Live flights: adsb.fi's open data API doesn't send CORS headers, so the browser can't
 // call it directly. The dev and preview servers forward /adsb to it; a static
@@ -11,7 +12,19 @@ const adsb = {
   },
 };
 
+// Which streamers are live: read from YouTube on the server side (electron/streams.js).
+const streams = (): Plugin => {
+  const use = (s: { middlewares: Connect.Server }) => {
+    s.middlewares.use('/streams.json', async (_req, res) => {
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify(await liveStreams()));
+    });
+  };
+  return { name: 'wxer-streams', configureServer: use, configurePreviewServer: use };
+};
+
 export default defineConfig({
+  plugins: [streams()],
   worker: { format: 'es' },
   optimizeDeps: { exclude: ['maplibre-gl'] },
   build: { target: 'es2022', chunkSizeWarningLimit: 1500 },

@@ -46,7 +46,10 @@ export interface NowcastResult {
 
 import { bilinear, blockMatch, boxBlur, denseField, downsample, median, type Vec } from './motion.ts';
 
-const N = 512;
+const N = 1024;
+/** the motion field and the paths along it are smooth: worked out this many times coarser */
+const FLOW = 16;
+const PATH = 8;
 const NO_ECHO = -15;
 
 function resample(f: NowcastInputFrame, cellKm: number, minDbz: number, incDbz: number): Float32Array {
@@ -84,7 +87,7 @@ self.onmessage = (ev: MessageEvent<NowcastRequest>) => {
     const frames = req.frames;
     if (frames.length < 2) throw new Error('Need at least two scans to estimate motion');
     const last = frames[frames.length - 1];
-    const rangeKm = Math.min(260, (last.firstBin + last.nBins) * last.gateKm);
+    const rangeKm = Math.min(460, (last.firstBin + last.nBins) * last.gateKm);
     const cellKm = (2 * rangeKm) / N;
 
     post({ progress: 0.05 });
@@ -117,7 +120,8 @@ self.onmessage = (ev: MessageEvent<NowcastRequest>) => {
       .map((v) => ({ x: v.x, y: v.y, u: v.perMin[0], v: v.perMin[1], w: Math.sqrt(v.w) }));
     const vecSet = good.length ? good : [{ x: m / 2, y: m / 2, u: 0, v: 0, w: 1 }];
 
-    const { U, V, cu, cv } = denseField(vecSet, N, coarse);
+    const q4 = FLOW / coarse;
+    const { U, V, cu, cv } = denseField(vecSet.map((v) => ({ ...v, x: v.x / q4, y: v.y / q4 })), N, FLOW, N / FLOW / 10);
     // convert coarse cells/min -> fine cells/min
     for (let i = 0; i < U.length; i++) {
       U[i] *= coarse;
@@ -148,29 +152,38 @@ self.onmessage = (ev: MessageEvent<NowcastRequest>) => {
     const sub = 4; // sub-steps per output step
     const dt = req.stepMinutes / sub;
     // Backward trajectories: track departure points for each grid cell.
-    const px = new Float32Array(N * N);
-    const py = new Float32Array(N * N);
-    for (let j = 0; j < N; j++)
-      for (let i = 0; i < N; i++) {
-        px[j * N + i] = i;
-        py[j * N + i] = j;
+    const M = N / PATH;
+    const px = new Float32Array(M * M);
+    const py = new Float32Array(M * M);
+    const start = (i: number) => (i + 0.5) * PATH - 0.5;
+    for (let j = 0; j < M; j++)
+      for (let i = 0; i < M; i++) {
+        px[j * M + i] = start(i);
+        py[j * M + i] = start(j);
       }
+    // (past the edge the flow carries on as it was there)
+    const edge = (v: number) => Math.max(0, Math.min(N - 1, v));
+    const flow = (F: Float32Array, x: number, y: number) => bilinear(F, N, edge(x), edge(y), 0);
     for (let s = 1; s <= steps; s++) {
       for (let q = 0; q < sub; q++) {
-        for (let k = 0; k < N * N; k++) {
-          const u = bilinear(U, N, px[k], py[k], 0);
-          const v = bilinear(V, N, px[k], py[k], 0);
+        for (let k = 0; k < M * M; k++) {
           // midpoint integration
-          const mx = px[k] - 0.5 * dt * u;
-          const my = py[k] - 0.5 * dt * v;
-          px[k] -= dt * bilinear(U, N, mx, my, u);
-          py[k] -= dt * bilinear(V, N, mx, my, v);
+          const mx = px[k] - 0.5 * dt * flow(U, px[k], py[k]);
+          const my = py[k] - 0.5 * dt * flow(V, px[k], py[k]);
+          px[k] -= dt * flow(U, mx, my);
+          py[k] -= dt * flow(V, mx, my);
         }
       }
       const lead = s * req.stepMinutes;
       let field = new Float32Array(N * N);
       for (let k = 0; k < N * N; k++) {
-        let val = bilinear(latest, N, px[k], py[k], NO_ECHO);
+        const i = k % N, j = (k / N) | 0;
+        // how far this spot's echo has come, between the four nearest paths
+        const gx = Math.max(0, Math.min(M - 1.001, (i + 0.5) / PATH - 0.5));
+        const gy = Math.max(0, Math.min(M - 1.001, (j + 0.5) / PATH - 0.5));
+        const a = gx | 0, b = gy | 0, tx = gx - a, ty = gy - b, c = b * M + a;
+        const mix = (F: Float32Array) => (F[c] * (1 - tx) + F[c + 1] * tx) * (1 - ty) + (F[c + M] * (1 - tx) + F[c + M + 1] * tx) * ty;
+        let val = bilinear(latest, N, mix(px) + i - start(gx), mix(py) + j - start(gy), NO_ECHO);
         if (trend && val > 5) val += Math.max(-0.3, Math.min(0.3, trend[k])) * Math.min(lead, 30) * 0.5;
         field[k] = val;
       }
@@ -180,7 +193,9 @@ self.onmessage = (ev: MessageEvent<NowcastRequest>) => {
         // blur in linear Z to preserve cores better than blurring dBZ
         const z = field.map((d) => (d > NO_ECHO ? Math.pow(10, d / 10) : 0));
         const zb = boxBlur(boxBlur(z, N, radius), N, radius);
-        field = zb.map((zz) => (zz > 0.3 ? 10 * Math.log10(zz) : NO_ECHO));
+        // (smoothed on its own that spreads every echo by the blur's width: it keeps the area it had)
+        const cover = boxBlur(boxBlur(field.map((d) => (d > 5 ? 1 : 0)), N, radius), N, radius);
+        field = zb.map((zz, k) => (zz > 0.3 && cover[k] > 0.4 ? 10 * Math.log10(zz) : NO_ECHO));
       }
       const data = new Uint8Array(N * N);
       for (let k = 0; k < N * N; k++) {
@@ -193,15 +208,15 @@ self.onmessage = (ev: MessageEvent<NowcastRequest>) => {
       post({ progress: 0.7 + (0.3 * s) / steps });
     }
 
-    // Storm-motion vectors for display (km/h), on the coarse grid every 2 cells
+    // Storm-motion vectors for display (km/h), about every 30 km
     const vectors: NowcastResult['vectors'] = [];
-    const mc = N / coarse;
+    const mc = N / FLOW;
     const half = (N * cellKm) / 2;
-    for (let j = 4; j < mc; j += 6)
-      for (let i = 4; i < mc; i += 6) {
+    for (let j = 1; j < mc; j += 2)
+      for (let i = 1; i < mc; i += 2) {
         const k = j * mc + i;
-        const cx = (i + 0.5) * coarse;
-        const cy = (j + 0.5) * coarse;
+        const cx = (i + 0.5) * FLOW;
+        const cy = (j + 0.5) * FLOW;
         if (latest[Math.floor(cy) * N + Math.floor(cx)] < 15) continue;
         vectors.push({
           x: -half + cx * cellKm,

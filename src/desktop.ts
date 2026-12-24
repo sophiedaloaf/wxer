@@ -1,11 +1,13 @@
 // The desktop (Electron) title bar. In a browser this does nothing.
 //
-// The window has no system frame, so this draws a slim glass strip across the top: the
-// map runs on underneath it, frosted like the floating islands. It is the window's drag
-// handle (double-click zooms/maximises, as the system's does), carries the window title
-// and a UTC clock, and on Windows and Linux its own minimise / maximise / close buttons.
+// The window has no system frame, so this draws its own across the top: the map
+// runs up under it, fading darker toward the edge. It is the window's drag
+// handle (double-click zooms/maximises, as the system's does), carries the app's menus
+// (src/ui/menuBar.ts), the window title and a UTC clock, and on Windows and Linux its own minimise / maximise / close buttons.
 // On macOS the real traffic lights sit inset at its left (placed by electron/main.js).
 // It hides in full screen, and the islands move up into its place.
+
+import { mountMenuBar, type Menu } from './ui/menuBar.ts';
 
 interface DesktopBridge {
   platform: string;
@@ -34,6 +36,15 @@ const ICONS = {
   close: '<svg viewBox="0 0 10 10" aria-hidden="true"><path d="M0.8 0.8l8.4 8.4M9.2 0.8l-8.4 8.4" /></svg>',
 };
 
+/** the app icon (WXER-Icon.png) without its tile, in lighter greys so it shows at this size */
+const LOGO = `<svg class="tbar-icon" viewBox="88 78 334 334" aria-hidden="true">
+  <defs><linearGradient id="tbar-g" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#fff" /><stop offset="1" stop-color="#8d9096" /></linearGradient></defs>
+  <circle cx="255" cy="245" r="143" fill="none" stroke="url(#tbar-g)" stroke-width="44" />
+  <path d="M251 249L301 199" stroke="#e4e5e8" stroke-width="15" />
+  <circle cx="251" cy="249" r="29" fill="#e4e5e8" />
+  <circle cx="311" cy="189" r="22" fill="none" stroke="#e4e5e8" stroke-width="14" />
+</svg>`;
+
 function mount(b: DesktopBridge) {
   const root = document.documentElement;
   const mac = b.platform === 'darwin';
@@ -43,7 +54,7 @@ function mount(b: DesktopBridge) {
   bar.className = 'titlebar';
   bar.innerHTML = `
     <div class="tbar-left">
-      <span class="tbar-name">WXER</span>
+      ${mac ? '' : LOGO}<span class="tbar-name">WXER</span>
     </div>
     <div class="tbar-title" id="tbar-title"></div>
     <div class="tbar-right">
@@ -58,7 +69,9 @@ function mount(b: DesktopBridge) {
       </div>`
       }
     </div>`;
-  document.body.prepend(bar);
+  const shade = document.createElement('div');
+  shade.className = 'tbar-shade';
+  document.body.prepend(bar, shade);
 
   // window title: the document's, minus the app name the bar already shows
   const titleEl = bar.querySelector<HTMLElement>('#tbar-title')!;
@@ -108,6 +121,14 @@ function mount(b: DesktopBridge) {
       }
     });
 }
+
+/** Put the app's menus beside its name (nothing to put them in, in a browser). */
+export function setMenus(menus: Menu[]) {
+  const left = document.querySelector<HTMLElement>('.tbar-left');
+  if (left) mountMenuBar(left, menus);
+}
+export const windowActions = bridge && { minimize: bridge.minimize, zoom: bridge.toggleMaximize, fullscreen: bridge.toggleFullscreen, close: bridge.close };
+export const isMac = bridge?.platform === 'darwin';
 
 if (bridge) {
   if (document.body) mount(bridge);

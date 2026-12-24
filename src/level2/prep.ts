@@ -436,10 +436,17 @@ export interface MixInput {
   time: number;
   baseKm: number; // cloud base above ground
   topKm: number;
+  /** reflectivity limits (dBZ): weaker echo is left out, stronger is capped */
+  minDbz?: number;
+  maxDbz?: number;
+  /** finer cells, and no lighting: for the ray-traced export (src/render/CloudTracer.ts) */
+  fine?: boolean;
+  /** finer cells, lit: the Ultra graphics preset, once the picture holds still */
+  hd?: boolean;
 }
 
 export interface MixResult {
-  rgba: Uint8Array; // R extinction, G sun transmittance, B material, A sky visibility
+  rgba: Uint8Array; // R extinction, G sun transmittance, B material, A sky visibility (fine: just R extinction, G material)
   n: number;
   nz: number;
   rKm: number;
@@ -482,51 +489,235 @@ const smooth = (x: number, a: number, b: number) => {
 
 /** Separable box max (dilate) or min (erode) over one N×N level, inside [i0,i1]×[j0,j1]. */
 function morph2d(src: Uint8Array, off: number, N: number, r: number, isMax: boolean, tmp: Uint8Array, i0: number, i1: number, j0: number, j1: number) {
-  for (let j = j0; j <= j1; j++) {
-    const row = off + j * N;
-    for (let i = i0; i <= i1; i++) {
-      let v = src[row + i];
-      const a = Math.max(i0, i - r);
-      const b = Math.min(i1, i + r);
-      for (let k = a; k <= b; k++) {
-        const x = src[row + k];
-        if (isMax ? x > v : x < v) v = x;
-      }
-      tmp[j * N + i] = v;
+  // The most (or least) in a window comes from windows half as wide, doubled until two of
+  // them side by side cover it: a handful of passes whatever the radius.
+  const W = i1 - i0 + 1, H = j1 - j0 + 1, len = 2 * r + 1;
+  const none = isMax ? 0 : 255;
+  const a = new Uint8Array(W + 2 * r);
+  for (let j = 0; j < H; j++) {
+    const row = off + (j0 + j) * N + i0;
+    const out = (j0 + j) * N + i0;
+    a.fill(none, 0, r);
+    a.fill(none, W + r);
+    let any = 0;
+    for (let i = 0; i < W; i++) any |= a[i + r] = src[row + i];
+    if (!any) {
+      tmp.fill(0, out, out + W);
+      continue;
     }
+    let w = 1;
+    for (; w * 2 <= len; w *= 2) {
+      const n = a.length - w;
+      if (isMax) for (let i = 0; i < n; i++) { if (a[i + w] > a[i]) a[i] = a[i + w]; }
+      else for (let i = 0; i < n; i++) if (a[i + w] < a[i]) a[i] = a[i + w];
+    }
+    const d = len - w;
+    if (isMax) for (let i = 0; i < W; i++) tmp[out + i] = a[i] > a[i + d] ? a[i] : a[i + d];
+    else for (let i = 0; i < W; i++) tmp[out + i] = a[i] < a[i + d] ? a[i] : a[i + d];
   }
-  for (let i = i0; i <= i1; i++) {
-    for (let j = j0; j <= j1; j++) {
-      let v = tmp[j * N + i];
-      const a = Math.max(j0, j - r);
-      const b = Math.min(j1, j + r);
-      for (let k = a; k <= b; k++) {
-        const x = tmp[k * N + i];
-        if (isMax ? x > v : x < v) v = x;
-      }
-      src[off + j * N + i] = v;
-    }
+  // north-south the same way, whole rows at a time (in memory order: columns took several times longer)
+  const b = new Uint8Array(W * (H + 2 * r)).fill(none);
+  for (let j = 0; j < H; j++) b.set(tmp.subarray((j0 + j) * N + i0, (j0 + j) * N + i0 + W), (j + r) * W);
+  let w = 1;
+  for (; w * 2 <= len; w *= 2) {
+    const n = b.length - w * W, o = w * W;
+    if (isMax) for (let i = 0; i < n; i++) { if (b[i + o] > b[i]) b[i] = b[i + o]; }
+    else for (let i = 0; i < n; i++) if (b[i + o] < b[i]) b[i] = b[i + o];
+  }
+  const d = (len - w) * W;
+  for (let j = 0; j < H; j++) {
+    const out = off + (j0 + j) * N + i0, q = j * W;
+    if (isMax) for (let i = 0; i < W; i++) src[out + i] = b[q + i] > b[q + d + i] ? b[q + i] : b[q + d + i];
+    else for (let i = 0; i < W; i++) src[out + i] = b[q + i] < b[q + d + i] ? b[q + i] : b[q + d + i];
   }
 }
 
+/**
+ * Take out rays: interference and the sun at the horizon fill a few neighbouring beams for
+ * tens of km while the beams beside them are empty. Weak echo only, and not where the
+ * correlation says rain, so a thin line of storms pointing at the radar stays.
+ */
+function dropSpikes(ref: Uint8Array, W: number, T: number, rho: Uint8Array | undefined, dopW: number): Uint8Array {
+  const LEN = 80; // gates: 20 km
+  const SIDE = 6; // rows: 3°
+  const nb = Math.floor(W / LEN);
+  let out = ref;
+  const fill = new Float32Array(ROWS * nb);
+  const weak = new Uint8Array(ROWS * nb);
+  for (let t = 0; t < T; t++) {
+    for (let r = 0; r < ROWS; r++)
+      for (let b = 0; b < nb; b++) {
+        let n = 0, z = 0, c = 0, nc = 0;
+        for (let g = b * LEN; g < (b + 1) * LEN; g++) {
+          const v = ref[(t * ROWS + r) * W + g];
+          if (v < 60) continue;
+          n++;
+          z += v;
+          const cc = rho && g < dopW ? rho[(t * ROWS + r) * dopW + g] : 240;
+          if (cc !== 240) {
+            c += cc;
+            nc++;
+          }
+        }
+        fill[r * nb + b] = n / LEN;
+        // mean under 30 dBZ, and correlation under 0.95 or mostly missing
+        weak[r * nb + b] = n && z / n < 126 && (nc < n * 0.3 || c / nc < 224.5) ? 1 : 0;
+      }
+    for (let r = 0; r < ROWS; r++)
+      for (let b = 0; b < nb; b++) {
+        if (!weak[r * nb + b] || fill[r * nb + b] < 0.7) continue;
+        if (fill[((r + SIDE) % ROWS) * nb + b] > 0.25 || fill[((r + ROWS - SIDE) % ROWS) * nb + b] > 0.25) continue;
+        if (out === ref) out = ref.slice();
+        // (with the ragged ray either side)
+        for (let d = -1; d <= 1; d++) {
+          const o = (t * ROWS + ((r + d + ROWS) % ROWS)) * W + b * LEN;
+          out.fill(0, o, o + LEN);
+        }
+      }
+  }
+  return out;
+}
+
+/** Take out specks: patches of weak echo a few km across that touch nothing else (seen from above). */
+function dropSpecks(P: Uint8Array, Zc: Uint8Array, N: number, NZ: number, cell: number) {
+  const NN = N * N;
+  const top = new Uint8Array(NN); // strongest echo of each column
+  for (let k = 0; k < NZ; k++) for (let c = 0, v = k * NN; c < NN; c++, v++) if (P[v] && Zc[v] > top[c]) top[c] = Zc[v];
+  const done = new Uint8Array(NN);
+  const minCells = 20 / (cell * cell); // km²
+  for (let s = 0; s < NN; s++) {
+    if (!top[s] || done[s]) continue;
+    const patch = [s];
+    done[s] = 1;
+    let max = 0;
+    for (let q = 0; q < patch.length; q++) {
+      const c = patch[q];
+      if (top[c] > max) max = top[c];
+      const i = c % N, j = (c - i) / N;
+      for (let dj = -1; dj <= 1; dj++)
+        for (let di = -1; di <= 1; di++) {
+          const n = (j + dj) * N + i + di;
+          if (i + di < 0 || i + di >= N || j + dj < 0 || j + dj >= N || !top[n] || done[n]) continue;
+          done[n] = 1;
+          patch.push(n);
+        }
+    }
+    if (patch.length >= minCells || max >= 66 + 2 * 40) continue; // (a small strong cell is a young storm)
+    for (const c of patch) for (let k = 0; k < NZ; k++) P[k * NN + c] = Zc[k * NN + c] = 0;
+  }
+}
+
+/**
+ * Smooth the finished cloud grid (1-2-1 along each axis), so its cells don't show as
+ * notches and steps in the cloud edges. Light and material are averaged over cloudy cells
+ * only and carried one cell outward: blending with the zeros of empty ones darkened the rims.
+ */
+function softenMix(rgba: Uint8Array, N: number, NZ: number) {
+  const NN = N * N;
+  type Level = { f: Float32Array; any: boolean };
+  const mk = (): Level => ({ f: new Float32Array(NN * 5), any: false });
+  const row = new Float32Array(NN * 5);
+  const rowAny = new Uint8Array(N);
+  // one level smoothed east-west and north-south: extinction, light ×2 and material (summed over cloudy cells), cloudy share
+  const flat = (k: number, out: Level) => {
+    if (out.any) out.f.fill(0);
+    out.any = false;
+    if (k >= NZ) return;
+    for (let j = 0; j < N; j++) {
+      rowAny[j] = 0;
+      const o0 = (k * NN + j * N) * 4;
+      for (let i = 0; i < N; i++) {
+        const o = o0 + i * 4;
+        const e = rgba[o];
+        if (!e) continue;
+        if (!rowAny[j]) row.fill(0, j * N * 5, (j + 1) * N * 5);
+        rowAny[j] = 1;
+        for (let d = -1; d <= 1; d++) {
+          if (i + d < 0 || i + d >= N) continue;
+          const w = d ? 0.25 : 0.5;
+          const q = (j * N + i + d) * 5;
+          row[q] += w * e;
+          row[q + 1] += w * rgba[o + 1];
+          row[q + 2] += w * rgba[o + 2];
+          row[q + 3] += w * rgba[o + 3];
+          row[q + 4] += w;
+        }
+      }
+    }
+    for (let j = 0; j < N; j++) {
+      if (!rowAny[j]) continue;
+      out.any = true;
+      for (let d = -1; d <= 1; d++) {
+        if (j + d < 0 || j + d >= N) continue;
+        const w = d ? 0.25 : 0.5;
+        const a = j * N * 5, b = (j + d) * N * 5;
+        for (let q = 0; q < N * 5; q++) out.f[b + q] += w * row[a + q];
+      }
+    }
+  };
+  let below = mk(), here = mk(), above = mk();
+  flat(0, here);
+  for (let k = 0; k < NZ; k++) {
+    flat(k + 1, above);
+    if (below.any || here.any || above.any) {
+      const A = below.f, B = here.f, C = above.f;
+      // (the lowest level has nothing under it: it stands in for itself)
+      const wa = k ? 0.25 : 0, wb = k ? 0.5 : 0.75;
+      for (let c = 0; c < NN; c++) {
+        const q = c * 5;
+        const n = wa * A[q + 4] + wb * B[q + 4] + 0.25 * C[q + 4];
+        if (n <= 0) continue;
+        const o = (k * NN + c) * 4;
+        rgba[o] = Math.round(wa * A[q] + wb * B[q] + 0.25 * C[q]);
+        for (let m = 1; m < 4; m++) rgba[o + m] = Math.round((wa * A[q + m] + wb * B[q + m] + 0.25 * C[q + m]) / n);
+      }
+    }
+    [below, here, above] = [here, above, below];
+  }
+}
+
+const scratch: Uint8Array[] = [];
 export function buildMix(inp: MixInput): MixResult {
-  const N = MIX_N;
+  const fine = !!inp.fine;
+  const hd = !!inp.hd && !fine;
+  const N = fine ? MIX_N * 2 : hd ? MIX_N * 1.5 : MIX_N;
   const R = Math.min(inp.maxRangeKm, 200);
   const cell = (2 * R) / N;
-  const dz = MIX_DZ;
-  const NZ = Math.min(64, Math.ceil(Math.min(inp.topKm + 1, 19) / dz));
+  const dz = fine || hd ? 0.2 : MIX_DZ;
+  const NZ = Math.min(fine || hd ? 96 : 64, Math.ceil(Math.min(inp.topKm + 1, 19) / dz));
   const NN = N * N;
-  const P = new Uint8Array(NN * NZ); // hydrometeor presence
-  const Zc = new Uint8Array(NN * NZ); // reflectivity code
-  const M = new Uint8Array(NN * NZ); // material flags: 1 hail, 2 debris
+  // (fine grids reuse theirs: a quarter gigabyte of new arrays per scan piled up faster
+  // than the browser cleared them away)
+  const grid = (i: number) => {
+    if (!fine && !hd) return new Uint8Array(NN * NZ);
+    if (!(scratch[i]?.length >= NN * NZ)) scratch[i] = new Uint8Array(NN * 96);
+    return scratch[i].fill(0);
+  };
+  const P = grid(0); // hydrometeor presence
+  const Zc = grid(1); // reflectivity code
+  const M = grid(2); // material flags: 1 hail, 2 debris
   const T = inp.tilts.length;
   const look = tiltLookup(inp.tilts);
   const groundKm = inp.antKm - 0.03;
   const els = inp.tilts.map((e) => e * DEG);
-  const { ref, refW, zdr, rho, dopW } = inp;
+  const { refW, zdr, rho, dopW } = inp;
+  const ref = dropSpikes(inp.ref, refW, T, rho, dopW);
   const cosE = els.map(Math.cos);
   const sinE = els.map(Math.sin);
   const lkScale = 1 / LOOKUP_STEP;
+  // gate at which each tilt's beam passes through each level (−1: never within range)
+  const gateAt = els.map((el) =>
+    Float32Array.from({ length: NZ }, (_, k) => {
+      const h = (k + 0.5) * dz - inp.antKm;
+      const b = RE_KM * Math.sin(el);
+      const g = (Math.sqrt(Math.max(0, b * b + h * (2 * RE_KM + h))) - b - GATE0_KM) / GATE_KM;
+      return h > 0 && g >= 0 && g < refW - 1 ? g : -1;
+    }),
+  );
+  // The dBZ range: weaker echo makes no cloud (the new edge thins out over 5 dBZ), stronger
+  // echo counts as the maximum, so a storm's core gets less dense rather than hollow.
+  const gate = Math.max(-100, inp.minDbz ?? -100);
+  const cap = inp.maxDbz ?? Infinity;
   for (let j = 0; j < N; j++) {
     const Y = -R + (j + 0.5) * cell;
     for (let i = 0; i < N; i++) {
@@ -567,9 +758,9 @@ export function buildMix(inp: MixInput): MixResult {
         const t0 = Math.floor(f);
         const t1 = Math.min(t0 + 1, T - 1);
         const w = f - t0;
-        const g0 = Math.max(0, Math.min(refW - 2, Math.floor(gF)));
-        const fg = Math.max(0, Math.min(1, gF - g0));
-        const bil = (t: number) => {
+        const bil = (t: number, gF: number) => {
+          const g0 = Math.max(0, Math.min(refW - 2, Math.floor(gF)));
+          const fg = Math.max(0, Math.min(1, gF - g0));
           const o0 = (t * ROWS + ra0) * refW + g0;
           const o1 = (t * ROWS + ra1) * refW + g0;
           const v00 = ref[o0] < 2 ? 0 : ref[o0];
@@ -578,12 +769,30 @@ export function buildMix(inp: MixInput): MixResult {
           const v11 = ref[o1 + 1] < 2 ? 0 : ref[o1 + 1];
           return (v00 + (v01 - v00) * fg) * (1 - fa) + (v10 + (v11 - v10) * fg) * fa;
         };
-        const ra = bil(t0);
-        const rb = bil(t1);
-        const zc = ra + (rb - ra) * w;
+        const ra = bil(t0, gF);
+        const rb = bil(t1, gF);
+        let zc = ra + (rb - ra) * w;
+        // Between two tilts, a layer's top or base read straight up and down comes out as
+        // a staircase: rings around the radar. Weak echo (layers, anvils) is also read
+        // sideways, where each beam passes through this same height.
+        const gLo = gateAt[t0][k]; // (the lower tilt gets there farther out)
+        const gHi = gateAt[t1][k];
+        if (t1 > t0 && gHi >= 0 && gLo > gHi && gF >= gHi && gF <= gLo) {
+          let side = (1 - ramp(Math.max(ra, rb), 116, 136)) * (1 - ramp((gLo - gHi) * GATE_KM, 25, 45)); // < 25 … 35 dBZ
+          // (only where the beam that sees it more goes on seeing it that far either way: not a lone shower)
+          const ts = ra >= rb ? t0 : t1;
+          if (side > 0) side *= ramp(Math.min(bil(ts, gHi), bil(ts, gLo)), 60, 84);
+          if (side > 0) {
+            const wh = (gF - gHi) / (gLo - gHi);
+            zc += (bil(t1, gHi) * (1 - wh) + bil(t0, gLo) * wh - zc) * 0.75 * side;
+          }
+        }
         if (zc < 60) continue; // < -3 dBZ
-        const dbz = (zc - 66) / 2;
+        let dbz = (zc - 66) / 2;
+        if (dbz < gate) continue;
+        if (dbz > cap) dbz = cap;
         let ccv = 1;
+        let noCc = false;
         let zdv = 0;
         if (g < dopW) {
           const o0 = (t0 * ROWS + row) * dopW + g;
@@ -591,6 +800,7 @@ export function buildMix(inp: MixInput): MixResult {
           if (rho) {
             let a = rho[o0];
             let b = rho[o1];
+            noCc = a === 240 && b === 240; // (smoothMoment's stand-in for none)
             if (a < 2) a = 240;
             if (b < 2) b = 240;
             ccv = (a + (b - a) * w + 60.5) / 300;
@@ -609,18 +819,20 @@ export function buildMix(inp: MixInput): MixResult {
         // and the weak boundary-layer return that is almost always clear air
         if (ccv < 0.8 && dbz < 30) continue;
         if (ccv < 0.92 && dbz < 18) continue;
-        if (hagl < 2.5 && dbz < 8) continue;
+        if (hagl < 2.5 && dbz < (noCc ? 18 : 8)) continue;
         let mat = 0;
         if (ccv < 0.84 && dbz >= 30 && hagl < 3.5) mat = 2; // lofted debris
         else if (dbz >= 55 && zdv < 1.5) mat = 1; // hail
         // cloud density: weak echo (anvil, light stratiform) is a translucent veil,
         // convective cores are opaque
-        P[v] = Math.round(255 * smooth(dbz, -2, 5) * (0.06 + 0.94 * Math.pow(ramp(dbz, 8, 35), 1.3)));
-        Zc[v] = Math.max(2, Math.min(255, Math.round(zc)));
+        P[v] = Math.round(255 * smooth(dbz, -2, 5) * (0.06 + 0.94 * Math.pow(ramp(dbz, 8, 35), 1.3)) * (0.3 + 0.7 * smooth(dbz, gate, gate + 5)));
+        Zc[v] = Math.max(2, Math.min(255, Math.round(dbz * 2 + 66)));
         M[v] = mat;
       }
     }
   }
+
+  dropSpecks(P, Zc, N, NZ, cell);
 
   // Clouds are continuous where radar sees gaps: close small holes at each level
   // (fills weak-echo vaults and speckle), then fill each column between the
@@ -640,13 +852,14 @@ export function buildMix(inp: MixInput): MixResult {
         }
     }
     if (i1 < 0) continue;
-    const pad = 3;
+    const pad = fine ? 5 : hd ? 4 : 3;
+    const rad = fine ? 4 : hd ? 3 : 2;
     i0 = Math.max(0, i0 - pad);
     j0 = Math.max(0, j0 - pad);
     i1 = Math.min(N - 1, i1 + pad);
     j1 = Math.min(N - 1, j1 + pad);
-    morph2d(P, off, N, 2, true, tmp, i0, i1, j0, j1);
-    morph2d(P, off, N, 2, false, tmp, i0, i1, j0, j1);
+    morph2d(P, off, N, rad, true, tmp, i0, i1, j0, j1);
+    morph2d(P, off, N, rad, false, tmp, i0, i1, j0, j1);
   }
   const kBase = Math.max(0, Math.floor((groundKm + inp.baseKm) / dz));
   for (let c = 0; c < NN; c++) {
@@ -669,7 +882,8 @@ export function buildMix(inp: MixInput): MixResult {
   }
 
   // Extinction and material
-  const rgba = new Uint8Array(NN * NZ * 4);
+  const S = fine ? 2 : 4, MT = fine ? 1 : 2; // bytes a cell, and which is the material
+  const rgba = new Uint8Array(NN * NZ * S);
   let kTop = -1;
   for (let k = 0; k < NZ; k++) {
     const hagl = (k + 0.5) * dz - groundKm;
@@ -691,74 +905,91 @@ export function buildMix(inp: MixInput): MixResult {
         s = Math.max(s, 0.85);
         mat = MAT.debris;
       }
-      const o = v * 4;
+      const o = v * S;
       const sc = Math.round(clamp01(s) * 255);
       if (!sc) continue;
       rgba[o] = sc;
-      rgba[o + 2] = Math.round(mat);
+      rgba[o + MT] = Math.round(mat);
       kTop = k;
     }
   }
 
-  // Cone of silence: above the highest tilt near the radar there is no data.
-  // Fill it from the mean cloud profile of a ring just outside the cone, per
-  // direction sector (an overcast stays overcast over the radar).
+  // Cone of silence: above the highest tilt there is no data, a disc over the radar that
+  // widens with height. Each level's is filled smoothly inward from the cloud on its rim
+  // (the harmonic function with those edge values), and only as far as cloud surrounds it:
+  // an overcast stays overcast over the radar, a storm on one side isn't drawn out to it.
   {
     const elMax = (inp.tilts[T - 1] + 0.5) * DEG;
-    const topKm = NZ * dz;
-    const sCone = Math.max(5, (topKm - inp.antKm) / Math.tan(elMax));
-    const SECT = 16;
-    const prof = new Float64Array(SECT * NZ);
-    const profMat = new Float64Array(SECT * NZ);
-    const cnt = new Float64Array(SECT);
-    const hObs = (sKm: number) => inp.antKm + sKm * Math.tan(elMax) + (sKm * sKm) / (2 * RE_KM);
-    for (let j = 0; j < N; j++)
-      for (let i = 0; i < N; i++) {
-        const X = -R + (i + 0.5) * cell;
-        const Y = -R + (j + 0.5) * cell;
-        const sKm = Math.hypot(X, Y);
-        if (sKm < sCone || sKm > sCone + 30) continue;
-        const q = Math.floor((((Math.atan2(X, Y) / (2 * Math.PI)) + 1) % 1) * SECT);
-        cnt[q]++;
-        for (let k = 0; k < NZ; k++) {
-          const o = (k * NN + j * N + i) * 4;
-          prof[q * NZ + k] += rgba[o];
-          profMat[q * NZ + k] += rgba[o + 2];
+    const NA = 72; // rim directions
+    const NR = 24;
+    const NF = 8; // Fourier terms
+    const rim = [new Float64Array(NA), new Float64Array(NA), new Float64Array(NA)]; // extinction, material, cloudy
+    const disc = new Float32Array((NR + 1) * NA * 3);
+    const cosT = Float64Array.from({ length: NA }, (_, a) => Math.cos((a / NA) * 2 * Math.PI));
+    for (let k = 0; k < NZ; k++) {
+      const h = (k + 0.5) * dz - inp.antKm;
+      if (h <= 0) continue;
+      const rad = h / Math.tan(elMax);
+      if (rad < cell || rad > R - 6) continue;
+      let seen = 0;
+      for (let a = 0; a < NA; a++) {
+        let e = 0, m = 0, c = 0;
+        const sa = Math.sin((a / NA) * 2 * Math.PI);
+        for (let d = 1; d <= 4; d++) {
+          const i = Math.round(((rad + d) * sa + R) / cell - 0.5);
+          const j = Math.round(((rad + d) * cosT[a] + R) / cell - 0.5);
+          const o = (k * NN + j * N + i) * S;
+          e += rgba[o];
+          m += rgba[o] * rgba[o + MT];
+          if (rgba[o] >= 12) c++;
         }
+        rim[0][a] = e / 4;
+        rim[1][a] = m / 4;
+        rim[2][a] = c / 4;
+        seen += c;
       }
-    // ring cloud base: lowest level where the mean profile is substantial
-    for (let q = 0; q < SECT; q++) if (cnt[q]) for (let k = 0; k < NZ; k++) {
-      prof[q * NZ + k] /= cnt[q];
-      profMat[q * NZ + k] /= cnt[q];
-    }
-    for (let j = 0; j < N; j++)
-      for (let i = 0; i < N; i++) {
-        const X = -R + (i + 0.5) * cell;
-        const Y = -R + (j + 0.5) * cell;
-        const sKm = Math.hypot(X, Y);
-        if (sKm >= sCone) continue;
-        // blend the two nearest sectors so there are no seams
-        const fq = (((Math.atan2(X, Y) / (2 * Math.PI)) + 1) % 1) * SECT - 0.5;
-        const q0 = (Math.floor(fq) + SECT) % SECT;
-        const q1 = (q0 + 1) % SECT;
-        const wq = fq - Math.floor(fq);
-        const k0 = Math.max(0, Math.floor(hObs(sKm) / dz) - 1);
-        // towards the cone's edge the fill fades into what the radar saw
-        const edge = smooth(sKm, sCone, sCone * 0.75);
-        for (let k = 0; k < NZ; k++) {
-          const e = prof[q0 * NZ + k] * (1 - wq) + prof[q1 * NZ + k] * wq;
-          if (e < 1) continue;
-          const o = (k * NN + j * N + i) * 4;
-          // above the observable top: full fill; below it, only lift what was seen toward the ring mean
-          const f = k >= k0 ? Math.max(edge, 0.85 * smooth(k, k0 - 3, k0 + 1)) : 0.6 * edge;
-          const v = Math.round(rgba[o] + (e - rgba[o]) * f);
-          if (v > rgba[o]) {
-            rgba[o] = v;
-            rgba[o + 2] = Math.round(profMat[q0 * NZ + k] * (1 - wq) + profMat[q1 * NZ + k] * wq);
-            if (k > kTop) kTop = k;
+      if (seen < NA) continue; // (under a quarter of the rim: nothing to carry in)
+      disc.fill(0);
+      for (let f = 0; f < 3; f++)
+        for (let n = 0; n <= NF; n++) {
+          let ca = 0, cb = 0;
+          for (let a = 0; a < NA; a++) {
+            ca += rim[f][a] * cosT[(a * n) % NA];
+            cb += rim[f][a] * cosT[(a * n + (NA * 3) / 4) % NA];
+          }
+          const norm = (n ? 2 : 1) / NA;
+          for (let q = 0; q <= NR; q++) {
+            const p = norm * Math.pow(q / NR, n);
+            for (let a = 0; a < NA; a++) disc[(q * NA + a) * 3 + f] += p * (ca * cosT[(a * n) % NA] + cb * cosT[(a * n + (NA * 3) / 4) % NA]);
           }
         }
-      }
+      const i0 = Math.max(0, Math.floor((R - rad) / cell)), i1 = Math.min(N - 1, Math.ceil((R + rad) / cell));
+      for (let j = i0; j <= i1; j++)
+        for (let i = i0; i <= i1; i++) {
+          const X = -R + (i + 0.5) * cell;
+          const Y = -R + (j + 0.5) * cell;
+          const q = (Math.hypot(X, Y) / rad) * NR;
+          if (q > NR) continue;
+          const an = ((Math.atan2(X, Y) / (2 * Math.PI) + 1) % 1) * NA;
+          const q0 = Math.min(NR - 1, Math.floor(q)), a0 = Math.floor(an) % NA, a1 = (a0 + 1) % NA;
+          const fq = q - q0, fa = an - Math.floor(an);
+          const at = (f: number) =>
+            (disc[(q0 * NA + a0) * 3 + f] * (1 - fa) + disc[(q0 * NA + a1) * 3 + f] * fa) * (1 - fq) +
+            (disc[((q0 + 1) * NA + a0) * 3 + f] * (1 - fa) + disc[((q0 + 1) * NA + a1) * 3 + f] * fa) * fq;
+          const e = at(0);
+          const v = Math.round(e * smooth(at(2), 0.4, 0.8));
+          const o = (k * NN + j * N + i) * S;
+          if (v <= rgba[o]) continue;
+          rgba[o] = Math.min(255, v);
+          rgba[o + MT] = Math.max(0, Math.min(255, Math.round(at(1) / e)));
+          if (k > kTop) kTop = k;
+        }
+    }
+  }
+
+  if (fine) {
+    // the ray tracer lights (and softens) it itself
+    return { rgba, n: N, nz: NZ, rKm: R, dz, occ: new Uint8Array(0), occDims: [0, 0, 0], sun: [0, 0], night: 0, shadow: new Uint8Array(0) };
   }
 
   // Lighting: optical depth toward the sun, accumulated level by level from the
@@ -844,7 +1075,7 @@ export function buildMix(inp: MixInput): MixResult {
     for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) a[j * N + i] = Math.exp(-shUp[(j + 1) * P2 + 1 + i]);
     const tmp = new Float32Array(NN);
     const box = (src: Float32Array, dst: Float32Array, horiz: boolean) => {
-      const rad = 2;
+      const rad = hd ? 3 : 2;
       for (let j = 0; j < N; j++)
         for (let i = 0; i < N; i++) {
           let sum = 0, cnt = 0;
@@ -863,6 +1094,8 @@ export function buildMix(inp: MixInput): MixResult {
     }
     for (let c = 0; c < NN; c++) shadow[c] = Math.round(a[c] * 255);
   }
+
+  softenMix(rgba, N, NZ);
 
   // occupancy: 8×8×4 blocks, dilated by one block
   const B = 8;

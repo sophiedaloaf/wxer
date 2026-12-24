@@ -9,8 +9,6 @@ export interface MenuItem {
   detail?: string;
   /** greyed out, not clickable */
   disabled?: boolean;
-  /** opens a page: marked with an arrow */
-  external?: boolean;
   action?: () => void;
 }
 export type MenuEntry = MenuItem | 'sep' | { header: string; lines?: string[] };
@@ -37,6 +35,8 @@ export function showMenu(x: number, y: number, entries: MenuEntry[]): MenuHandle
   let open = true;
 
   const fill = (row: HTMLElement, it: MenuItem) => {
+    // (the row itself takes the press, not its contents: a lookup that lands mid-click
+    // replaces them, and the click would be lost)
     row.replaceChildren();
     row.className = `ctx-item${it.disabled ? ' disabled' : ''}`;
     const ic = document.createElement('span');
@@ -55,12 +55,6 @@ export function showMenu(x: number, y: number, entries: MenuEntry[]): MenuHandle
       txt.append(d);
     }
     row.append(ic, txt);
-    if (it.external) {
-      const a = document.createElement('span');
-      a.className = 'ctx-ext';
-      a.textContent = '↗';
-      row.append(a);
-    }
     row.onclick = it.disabled || !it.action ? null : () => {
       handle.close();
       it.action!();

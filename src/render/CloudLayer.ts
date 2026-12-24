@@ -188,7 +188,7 @@ vec3 packDepth(float d) {
   return e;
 }
 
-// ---- the 2D cloud sheet (Ultra performance, zoomed out) ----
+// ---- the 2D cloud sheet (Performance graphics, zoomed out) ----
 // The same data and noise as the volume, read once on a sheet at mid-cloud height
 // instead of marched: coverage of all five layers → opacity, the noise breaking it into
 // the same billows, thickness → how opaque and bright. Relief comes from the sheet
@@ -361,7 +361,7 @@ void main() {
     // far clouds fade into the haze at the horizon (flat map: the view near the ground)
     vec3 haze = skyColor(normalize(vec3(rd.xy, 0.0) + vec3(0.0, 0.0, 1e-4)), sd, false);
     float ph = 0.95 + 1.8 * pow(max(cosA, 0.0), 10.0) + 0.25 * cosA * cosA;
-    for (int i = 0; i < 96; i++) {
+    for (int i = 0; i < 128; i++) {
       if (i >= u_steps) break;
       float t = t0 + (float(i) + j) * dt;
       vec3 p = ro + rd * t;
@@ -412,7 +412,7 @@ void main() {
     }
   }
 
-  // the 2D sheet, cross-fading with the march (zooming in, Ultra performance hands the
+  // the 2D sheet, cross-fading with the march (zooming in, Performance hands the
   // sheet over to the lite volume)
   if (u_flat2d > 0.001 && u_cloudFade > 0.0 && !offMap) {
     vec3 hz = skyColor(normalize(vec3(rd.xy, 0.0) + vec3(0.0, 0.0, 1e-4)), sd, false);
@@ -537,7 +537,7 @@ export class CloudLayer implements CustomLayerInterface {
   scale = 0.5;
   steps = 40;
   /**
-   * Ultra performance: zoomed out the clouds are a lit 2D sheet (a few texture reads a
+   * Performance graphics: zoomed out the clouds are a lit 2D sheet (a few texture reads a
    * pixel), handing over to a lighter, coarser volume between zoom 5.5 and 6.5
    */
   lite = false;

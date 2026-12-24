@@ -7,6 +7,7 @@
 
 import * as maplibregl from 'maplibre-gl';
 import { GLSL_SPHERE, globeView } from './globe.ts';
+import { meet } from './pick.ts';
 import { type CustomLayerInterface, type CustomRenderMethodInput, type Map as MlMap } from 'maplibre-gl';
 
 export interface PolarFrame {
@@ -97,7 +98,8 @@ void main() {
     float dlon = lon - u_site.x;
     float dlat = lat - u_site.y;
     float a = sin(dlat * 0.5) * sin(dlat * 0.5) + cos(u_site.y) * cos(lat) * sin(dlon * 0.5) * sin(dlon * 0.5);
-    float s = 2.0 * R * asin(min(1.0, sqrt(a)));
+    float sq = min(1.0, sqrt(a));
+    float s = 2.0 * R * sq * (1.0 + sq * sq / 6.0);                    // (small: see the fragment shader)
     float phi = s / RE;
     float r = RE * sin(phi) / cos(u_elev + phi);                       // slant range, km
     float h = sqrt(r * r + RE * RE + 2.0 * r * RE * sin(u_elev)) - RE;  // beam height above antenna, km
@@ -145,9 +147,17 @@ const float TAU = 6.283185307179586;
 const float R = 6371.0;
 const float RE = 6371.0 * 4.0 / 3.0;
 
+// Graphics cards only approximate asin, atan and sin: over a radar's range that put the
+// scan up to 700 m from where it belongs. These are small angles, where a few terms of the
+// series are exact to the last bit.
+float asinS(float x) { float q = x * x; return x * (1.0 + q * (1.0 / 6.0 + q * (3.0 / 40.0 + q * 5.0 / 112.0))); }
+float atanS(float x) { float q = x * x; return x * (1.0 - q * (1.0 / 3.0 - q * (0.2 - q / 7.0))); }
+float sinS(float x) { float q = x * x; return x * (1.0 - q * (1.0 / 6.0 - q / 120.0)); }
+float sinhS(float x) { float q = x * x; return x * (1.0 + q * (1.0 / 6.0 + q / 120.0)); }
+
 vec4 polarSample(sampler2D tex, sampler2D lut, vec4 geom, float elev, float s, float az, out bool inRange) {
   float phi = s / RE;
-  float r = RE * sin(phi) / cos(elev + phi);    // slant range along the beam, km
+  float r = RE * sinS(phi) / cos(elev + phi);   // slant range along the beam, km
   float bin = r / geom.x - geom.y;
   inRange = bin >= 0.0 && bin < geom.z;
   if (!inRange) return vec4(0.0);
@@ -157,16 +167,18 @@ vec4 polarSample(sampler2D tex, sampler2D lut, vec4 geom, float elev, float s, f
 }
 
 void main() {
-  vec2 m = u_center + v_rel;
-  float lon = m.x * TAU - PI;
-  float lat = atan(sinh(PI * (1.0 - 2.0 * m.y)));
-  float lon0 = u_site.x;
+  // worked from the offset to the radar, not the place itself, which has too few digits
   float lat0 = u_site.y;
-  float dlon = lon - lon0;
-  float dlat = lat - lat0;
-  float a = sin(dlat * 0.5) * sin(dlat * 0.5) + cos(lat0) * cos(lat) * sin(dlon * 0.5) * sin(dlon * 0.5);
-  float s = 2.0 * R * asin(min(1.0, sqrt(a)));     // ground distance km
-  float az = atan(sin(dlon) * cos(lat), cos(lat0) * sin(lat) - sin(lat0) * cos(lat) * cos(dlon));
+  float dlon = v_rel.x * TAU;
+  float dy = -v_rel.y * PI;                        // half the difference in Mercator northing
+  float north = PI * (1.0 - 2.0 * u_center.y);
+  float dlat = 2.0 * atanS(sinhS(dy) / cosh(north + dy));
+  float lat = lat0 + dlat;
+  float sla = sinS(dlat * 0.5);
+  float slo = sinS(dlon * 0.5);
+  float a = sla * sla + cos(lat0) * cos(lat) * slo * slo;
+  float s = 2.0 * R * asinS(min(1.0, sqrt(a)));    // ground distance km
+  float az = atan(sinS(dlon) * cos(lat), sinS(dlat) + sin(lat0) * cos(lat) * 2.0 * slo * slo);
   if (az < 0.0) az += TAU;
 
   vec4 c;
@@ -254,6 +266,8 @@ export class RadarLayer implements CustomLayerInterface {
   sweepPeriod = 9000;
   private reveal: { prevKey: string; start: number; t0: number } | null = null;
   onRevealDone?: () => void;
+  /** the flat map's matrix as last drawn with (null: on the globe) */
+  private seen: Float64Array | null = null;
 
   constructor(id: string) {
     this.id = id;
@@ -447,6 +461,14 @@ export class RadarLayer implements CustomLayerInterface {
     this.map?.triggerRepaint();
   }
 
+  /** the scan on screen is on the graphics card, and fitted to the ground it lies on */
+  get ready(): boolean {
+    if (!this.current || this.opacity <= 0) return true;
+    const f = this.frames.get(this.current);
+    const draped = this.zmode === 2 || (this.zmode === 1 && !(f?.frame.kind === 'radial' && f.frame.elevAngle > 0.05));
+    return !!f && (!draped || f.mesh.groundGen === this.terrainGen);
+  }
+
   get currentKey(): string | null {
     return this.current;
   }
@@ -457,6 +479,21 @@ export class RadarLayer implements CustomLayerInterface {
 
   getLut(key: string): Uint8Array | undefined {
     return this.luts.get(key);
+  }
+
+  /** Replace a frame's colours. */
+  setLut(key: string, lutRGBA: Uint8Array): void {
+    if (!this.luts.has(key)) return;
+    this.luts.set(key, lutRGBA);
+    const wait = this.pending.get(key);
+    if (wait) wait.lut = lutRGBA;
+    const f = this.frames.get(key);
+    const gl = this.gl;
+    if (!f || !gl) return;
+    gl.bindTexture(gl.TEXTURE_2D, f.lut);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 256, 1, gl.RGBA, gl.UNSIGNED_BYTE, lutRGBA);
+    this.map?.triggerRepaint();
   }
 
   /** Turn the rotating beam on/off (live single-site view). */
@@ -475,6 +512,14 @@ export class RadarLayer implements CustomLayerInterface {
     return ((((now - this.sweepT0) % this.sweepPeriod) + this.sweepPeriod) % this.sweepPeriod) / this.sweepPeriod * Math.PI * 2;
   }
 
+  /** The rotating beam now (null: off); while it paints a new scan over `prevKey`, how far it's got (radians). */
+  get beam(): { angle: number; reveal?: { prevKey: string; painted: number } } | null {
+    if (!this.sweepOn) return null;
+    const now = performance.now();
+    const r = this.reveal;
+    return { angle: this.beamAngle(now), reveal: r ? { prevKey: r.prevKey, painted: Math.min(1, (now - r.t0) / this.sweepPeriod) * Math.PI * 2 } : undefined };
+  }
+
   /** Reveal the current frame over `prevKey`, starting at the beam's present azimuth. */
   startReveal(prevKey: string): void {
     if (!this.sweepOn || !this.frames.has(prevKey) || prevKey === this.current) return;
@@ -485,6 +530,45 @@ export class RadarLayer implements CustomLayerInterface {
 
   get revealing(): boolean {
     return this.reveal !== null;
+  }
+
+  /** The scan showing at an azimuth (radians): a new one is painted in over the last behind the beam. */
+  shownAt(az: number): string | null {
+    const r = this.reveal;
+    if (!this.sweepOn || !r || !this.frames.has(r.prevKey)) return this.current;
+    const done = ((performance.now() - r.t0) / this.sweepPeriod) * Math.PI * 2;
+    return (((az - r.start) % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2) <= done ? this.current : r.prevKey;
+  }
+
+  /**
+   * In 3D a scan hangs at its beam's height, so what shows at a screen point isn't over the
+   * ground there. Returns the place on the scan ([lon, lat]; null: the line of sight misses
+   * it, or the ground is in the way), or undefined when the scan lies on the ground.
+   */
+  surfaceAt(x: number, y: number, ground: { lng: number; lat: number }): [number, number] | null | undefined {
+    const f = this.current ? this.frames.get(this.current) : undefined;
+    const map = this.map;
+    if (!f || !map || !this.seen || this.zmode !== 1 || f.frame.kind !== 'radial' || !(f.frame.elevAngle > 0.05)) return undefined;
+    const fr = f.frame;
+    const site = (fr.heightFt ?? 0) * 0.3048 + 20;
+    const up = f.zscale * this.exaggeration;
+    const lngLat = (mx: number, my: number): [number, number] => [mx * 360 - 180, (Math.atan(Math.sinh(Math.PI * (1 - 2 * my))) * 180) / Math.PI];
+    const height = (mx: number, my: number) => {
+      const p = polarAt(fr, ...lngLat(mx, my));
+      return (site + p.beamKm * 1000) * up;
+    };
+    const R = frameRangeKm(fr);
+    const w = (R * 1000 * f.zscale) * 1.15;
+    const el = map.getCanvas();
+    const hit = meet(this.seen, (x / el.clientWidth) * 2 - 1, 1 - (y / el.clientHeight) * 2, height, [f.center[0] - w, f.center[1] - w, 0], [f.center[0] + w, f.center[1] + w, (site + polarHeight(fr, R) * 1000) * up * 1.01]);
+    if (!hit) return null;
+    // the ground, where it's nearer than the scan, hides it
+    const { from, dir } = hit.s;
+    const flat = dir[0] ** 2 + dir[1] ** 2;
+    const g = maplibregl.MercatorCoordinate.fromLngLat(ground);
+    const tg = ((g.x - from[0]) * dir[0] + (g.y - from[1]) * dir[1]) / flat;
+    if (flat > (dir[2] * 0.05) ** 2 && tg > 0 && tg < hit.t * 0.995) return null;
+    return lngLat(hit.x, hit.y);
   }
 
   setOpacity(o: number): void {
@@ -501,6 +585,7 @@ export class RadarLayer implements CustomLayerInterface {
     g.useProgram(this.program);
     const gv = globeView(args);
     this.matFlat.set(gv.flat);
+    this.seen = gv.t > 0 ? null : Float64Array.from(gv.flat);
     this.matSphere.set(gv.sphere);
     g.uniformMatrix4fv(this.loc.u_matrix, false, this.matFlat);
     g.uniformMatrix4fv(this.loc.u_sphere, false, this.matSphere);
@@ -604,27 +689,40 @@ export class RadarLayer implements CustomLayerInterface {
   }
 }
 
-/** CPU-side lookup of the data level under a lon/lat (for the inspector). */
-export function sampleFrame(fr: RenderFrame, lon: number, lat: number): { level: number; rangeKm: number; azDeg: number; beamKm: number } | null {
+/** height of a polar scan's beam above the antenna (km) at a ground distance */
+function polarHeight(fr: PolarFrame, s: number): number {
+  const RE = (6371 * 4) / 3;
+  const el = (fr.elevAngle * Math.PI) / 180;
+  const phi = s / RE;
+  const r = (RE * Math.sin(phi)) / Math.cos(el + phi);
+  return Math.sqrt(r * r + RE * RE + 2 * r * RE * Math.sin(el)) - RE;
+}
+
+/** distance (km) and azimuth (radians) of a place from the radar, and the beam's height there */
+function polarAt(fr: RenderFrame, lon: number, lat: number): { s: number; az: number; beamKm: number } {
   const toR = Math.PI / 180;
-  const R = 6371;
-  const RE = (R * 4) / 3;
   const lat0 = fr.lat * toR;
   const la = lat * toR;
   const dlon = (lon - fr.lon) * toR;
   const dlat = la - lat0;
   const a = Math.sin(dlat / 2) ** 2 + Math.cos(lat0) * Math.cos(la) * Math.sin(dlon / 2) ** 2;
-  const s = 2 * R * Math.asin(Math.min(1, Math.sqrt(a)));
+  const s = 2 * 6371 * Math.asin(Math.min(1, Math.sqrt(a)));
   let az = Math.atan2(Math.sin(dlon) * Math.cos(la), Math.cos(lat0) * Math.sin(la) - Math.sin(lat0) * Math.cos(la) * Math.cos(dlon));
   if (az < 0) az += 2 * Math.PI;
+  return { s, az, beamKm: fr.kind === 'radial' ? polarHeight(fr, s) : NaN };
+}
+
+/** CPU-side lookup of the data level under a lon/lat (for the inspector). */
+export function sampleFrame(fr: RenderFrame, lon: number, lat: number): { level: number; rangeKm: number; azDeg: number; beamKm: number } | null {
+  const toR = Math.PI / 180;
+  const RE = (6371 * 4) / 3;
+  const { s, az, beamKm } = polarAt(fr, lon, lat);
   if (fr.kind === 'radial') {
-    const el = fr.elevAngle * toR;
     const phi = s / RE;
-    const r = (RE * Math.sin(phi)) / Math.cos(el + phi);
+    const r = (RE * Math.sin(phi)) / Math.cos(fr.elevAngle * toR + phi);
     const bin = Math.floor(r / fr.gateKm - fr.firstBin);
     if (bin < 0 || bin >= fr.nBins) return null;
     const row = Math.floor((az / (2 * Math.PI)) * fr.nRadials) % fr.nRadials;
-    const beamKm = Math.sqrt(r * r + RE * RE + 2 * r * RE * Math.sin(el)) - RE;
     return { level: fr.data[row * fr.nBins + bin], rangeKm: s, azDeg: az / toR, beamKm };
   }
   const x = s * Math.sin(az);

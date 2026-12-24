@@ -1,9 +1,9 @@
-import './desktop.ts';
+import { isMac, setMenus, windowActions } from './desktop.ts';
 import { Lightning } from './lightning/engine.ts';
 import { OceanLayer } from './ocean/OceanLayer.ts';
 import { CloudLayer, skyColors } from './render/CloudLayer.ts';
 import { BuildingLayer } from './render/BuildingLayer.ts';
-import { gpuName, guessTier, profile, type GfxSetting } from './gfx.ts';
+import { gpuName, guessTier, isHighEnd, profile, savedGfx, saveGfx, type GfxProfile, type GfxSetting } from './gfx.ts';
 import { GLOBE_PROJECTION } from './render/globe.ts';
 import { NIGHT_LIGHTS_SOURCE, NightLayer } from './render/NightLayer.ts';
 import { sunEcef, sunLocal } from './sun.ts';
@@ -11,7 +11,11 @@ import { VolumeLayer, echoTop as echoTopKm, type VolumeStyle } from './render/Vo
 import { VolumePlayer } from './level2/player.ts';
 import { PrepClient } from './level2/prepClient.ts';
 import { Level2Loader, listVolumes, type VolumeKey } from './level2/loader.ts';
+import { DBZ_MAX, DBZ_MIN, fixRange, gateLut, gateTiles, tileValue, isOpen, limits, rangeText, type DbzRange } from './render/dbzRange.ts';
+import { SharpCC, FEED_MS } from './level2/sharpCC.ts';
 import { FIELDS, volumeLut, maskLut, shellLevels } from './level2/style.ts';
+import { sampleVolume, tiltLookup } from './level2/parse.ts';
+import { inside, sight } from './render/pick.ts';
 import { computeSection, drawSection, type SectionResult } from './ui/section.ts';
 import { splashDismissed, splashDone, splashStage } from './ui/splash.ts';
 import 'maplibre-gl/dist/maplibre-gl.css';
@@ -27,13 +31,25 @@ import type { L3Product } from './level3/parse.ts';
 import { PRODUCTS, PRODUCT_BY_ID, buildColorLut, buildValueLut, formatValue, type ValueLut } from './level3/products.ts';
 import { SCALES, cssGradient, colorAt, legendPos } from './level3/colors.ts';
 import { RasterFrames } from './layers/rasterFrames.ts';
+import { ScanCard } from './ui/scanCard.ts';
 import { MOSAICS, mosaicFrame, mosaicLegendUrl, mosaicTimes, iemCompositeFrame, iemCompositeTimes, hrrrRun, hrrrFrame } from './layers/sources.ts';
 import { AlertsLayer } from './layers/alerts.ts';
+import { WarningHistory, WARNING_SOURCE } from './layers/warningHistory.ts';
+import type { StampLegend } from './export/stamp.ts';
+import { DiscussionLayer, showDiscussion } from './layers/discussions.ts';
+import { initStreams } from './ui/streams.ts';
+import { initFeed } from './ui/feed.ts';
+import { showSounding } from './ui/sounding.ts';
 import { OutlookLayer, daysFor, kindsFor, fixSel, outlookDate, validText, KIND_LABEL, SERIES_LABEL, type OutlookSel, type OutlookSeries, type OutlookKind } from './layers/outlook.ts';
 import { TrafficLayer } from './traffic/TrafficLayer.ts';
 import { poseAt } from './traffic/flights.ts';
 import { dist as trafficDist } from './traffic/amtrak.ts';
+import { showForecast } from './ui/forecast.ts';
 import { showMenu, closeMenu, type MenuEntry } from './ui/contextMenu.ts';
+import type { MenuEntry as BarEntry } from './ui/menuBar.ts';
+import { openRenderDialog } from './ui/renderDialog.ts';
+import type { RenderHost } from './export/render.ts';
+import { canTrace } from './render/CloudTracer.ts';
 import type { NowcastRequest, NowcastResult } from './nowcast/nowcast.worker.ts';
 
 // ---------------------------------------------------------------------------
@@ -58,6 +74,8 @@ interface TFrame {
 const SITES = (sitesJson as Site[]).filter((s) => !s.id.startsWith('T') || s.id === 'TJUA');
 const SITE_BY_ID = new Map(SITES.map((s) => [s.id, s]));
 
+type Basemap = 'satellite' | 'gray' | 'dark' | 'light';
+
 const state = {
   mode: 'mosaic' as 'mosaic' | 'site',
   /** no product on the map (the chip's ×): nothing loads until one is picked */
@@ -76,8 +94,12 @@ const state = {
   model: 'nowcast' as 'nowcast' | 'hrrr',
   forecastKind: null as null | 'nowcast' | 'hrrr',
   opacity: 0.9,
-  toggles: { alerts: true, outlook: false, sites: true, sweep: true, underlay: false, rings: true, lightning: true, ocean: true, daynight: true, clouds: true, buildings: true, flights: false, trains: false },
-  basemap: 'satellite' as 'light' | 'satellite',
+  /** reflectivity outside this isn't drawn (src/render/dbzRange.ts) */
+  dbz: [DBZ_MIN, DBZ_MAX] as DbzRange,
+  /** the 3D clouds' base, km above ground */
+  cloudBase: FIELDS.mix.th.def,
+  toggles: { alerts: true, discussions: true, outlook: false, sites: true, sweep: true, underlay: false, rings: true, lightning: true, ocean: true, daynight: true, clouds: true, buildings: true, flights: false, trains: false },
+  basemap: 'satellite' as Basemap,
   terrain3d: false,
   exag: 1.5,
   radarZ: 'beam' as 'beam' | 'ground',
@@ -95,6 +117,8 @@ type View = { center: [number, number]; zoom: number; bearing: number; pitch: nu
 type Saved = {
   toggles?: Partial<typeof state.toggles>;
   opacity?: number;
+  dbz?: DbzRange;
+  cloudBase?: number;
   basemap?: typeof state.basemap;
   exag?: number;
   radarZ?: typeof state.radarZ;
@@ -116,7 +140,9 @@ const saved: Saved = (() => {
   for (const k of Object.keys(state.toggles) as (keyof typeof state.toggles)[])
     if (typeof saved.toggles?.[k] === 'boolean') state.toggles[k] = saved.toggles[k]!;
   if (num(saved.opacity, 0.2, 1)) state.opacity = saved.opacity!;
-  if (saved.basemap === 'light' || saved.basemap === 'satellite') state.basemap = saved.basemap;
+  state.dbz = fixRange(saved.dbz);
+  if (num(saved.cloudBase, FIELDS.mix.th.min, FIELDS.mix.th.max)) state.cloudBase = saved.cloudBase!;
+  if ((['satellite', 'gray', 'dark', 'light'] as unknown[]).includes(saved.basemap)) state.basemap = saved.basemap!;
   if (num(saved.exag, 1, 4)) state.exag = saved.exag!;
   if (saved.radarZ === 'beam' || saved.radarZ === 'ground') state.radarZ = saved.radarZ;
   if (num(saved.fps, 1, 30)) state.fps = saved.fps!;
@@ -129,16 +155,23 @@ let saveTimer = 0;
 /** write the settings (debounced: sliders and camera moves call this often) */
 function saveSettings() {
   clearTimeout(saveTimer);
-  saveTimer = window.setTimeout(() => {
-    const { toggles, opacity, basemap, exag, radarZ, fps } = state;
-    const out: Saved = { toggles, opacity, basemap, exag, radarZ, fps, outlook: state.outlook, hash: location.hash, view: saved.view };
-    try {
-      localStorage.setItem(SETTINGS_KEY, JSON.stringify(out));
-    } catch {
-      // storage full or blocked (private mode): settings just aren't kept
-    }
-  }, 400);
+  saveTimer = window.setTimeout(writeSettings, 400);
 }
+function writeSettings() {
+  clearTimeout(saveTimer);
+  saveTimer = 0;
+  const { toggles, opacity, dbz, cloudBase, basemap, exag, radarZ, fps } = state;
+  const out: Saved = { toggles, opacity, dbz, cloudBase, basemap, exag, radarZ, fps, outlook: state.outlook, hash: location.hash, view: saved.view };
+  try {
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify(out));
+  } catch {
+    // storage full or blocked (private mode): settings just aren't kept
+  }
+}
+// closed right after a change: don't lose it
+addEventListener('pagehide', () => {
+  if (saveTimer) writeSettings();
+});
 
 const valueLuts = new Map<string, ValueLut>();
 const decoder = new DecoderPool();
@@ -217,15 +250,50 @@ function maxZoomFor() {
   return state.toggles.flights || state.toggles.trains ? 19 : MAPTILER_KEY ? 18 : 15;
 }
 
-const BASEMAPS: Record<string, string | StyleSpecification | (() => Promise<StyleSpecification>)> = {
+const DARK_STYLE = 'https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json';
+const darkStyle = () =>
+  fetch(DARK_STYLE).then((r) => {
+    if (!r.ok) throw new Error(`basemap: HTTP ${r.status}`);
+    return r.json() as Promise<StyleSpecification>;
+  });
+
+const BASEMAPS: Record<Basemap, string | (() => Promise<StyleSpecification>)> = {
   light: 'https://basemaps.cartocdn.com/gl/positron-gl-style/style.json',
+  dark: DARK_STYLE,
+  // the dark style in neutral mid grays: no colour of its own to mix with the radar's
+  gray: async () => {
+    const base = await darkStyle();
+    const paint = (l: (typeof base.layers)[number], p: Record<string, unknown>) => ({ ...l, paint: { ...l.paint, ...p } }) as typeof l;
+    return {
+      ...base,
+      layers: base.layers.map((l) => {
+        const src = 'source-layer' in l ? l['source-layer'] : '';
+        if (l.type === 'background') return paint(l, { 'background-color': '#5b5e62' });
+        if (l.type === 'fill') {
+          if (l.id === 'water') return paint(l, { 'fill-color': '#3e4145' });
+          if (src === 'landuse') return paint(l, { 'fill-color': l.id === 'landuse_residential' ? '#62656a' : '#565a5c' });
+          if (l.id === 'building-top') return paint(l, { 'fill-color': '#6a6d72', 'fill-outline-color': '#5b5e62' });
+        }
+        if (l.type === 'line') {
+          if (src === 'water') return paint(l, { 'line-color': '#3e4145' });
+          if (src === 'boundaries')
+            return paint(l, { 'line-color': l.id === 'boundary_country_outline' ? '#4a4d51' : l.id === 'boundary_county' ? '#75797e' : '#a3a7ac' });
+          return paint(l, { 'line-color': /_case|_dash/.test(l.id) ? '#4c4f53' : '#7c8086' });
+        }
+        // (house numbers are there for the 3D buildings' sake, and never shown)
+        if (l.type === 'symbol' && l.id !== 'housenumber')
+          return paint(l, { 'text-color': src === 'places' ? '#eceef0' : '#c9ccd0', 'text-halo-color': 'rgba(52, 54, 58, 0.85)', 'text-halo-width': 1 });
+        return l;
+      }),
+    };
+  },
   // Satellite imagery (see satelliteSource) under the labels and boundaries of CARTO's
-  // dark vector style (same keyless tiles as the dark basemap).
+  // dark vector style (the same keyless tiles).
   // Not USGS National Map imagery: it switches from a brown global mosaic to NAIP
   // aerials at z9, a visible change of imagery while zooming (and in tilted views).
   satellite: async () => {
     const [base, imagery] = await Promise.all([
-      fetch('https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json').then((r) => r.json() as Promise<StyleSpecification>),
+      darkStyle(),
       satelliteSource(),
     ]);
     const keep = base.layers.filter((l) => l.type === 'symbol' || (l.type === 'line' && /boundary|admin/i.test(l.id)));
@@ -243,12 +311,13 @@ const BASEMAPS: Record<string, string | StyleSpecification | (() => Promise<Styl
 maplibregl.setWorkerUrl(maplibreWorkerUrl);
 splashStage('Loading the basemap…', 0.12);
 
-// Start on the satellite map (with the globe), built before the map so there's no
+// Start on the chosen map (satellite unless changed), built before the map so there's no
 // flash of another style; the light map if its pieces can't be fetched.
 const initialStyle: string | StyleSpecification = await (async () => {
-  if (state.basemap === 'light') return BASEMAPS.light as string;
+  const def = BASEMAPS[state.basemap];
+  if (typeof def === 'string') return def;
   try {
-    const st = await (BASEMAPS.satellite as () => Promise<StyleSpecification>)();
+    const st = await def();
     return { ...st, projection: GLOBE_PROJECTION as unknown as maplibregl.ProjectionSpecification };
   } catch {
     state.basemap = 'light';
@@ -271,8 +340,8 @@ const map = new maplibregl.Map({
   canvasContextAttributes: { antialias: false },
 });
 map.addControl(new maplibregl.AttributionControl({ compact: true }), 'bottom-right');
-// on a phone the credits start folded to their (i): opened, they cover a strip of map
-if (matchMedia('(max-width: 640px), (pointer: coarse) and (max-height: 500px)').matches) {
+// where there's little room the credits start folded to their (i): opened, they cover a strip of map
+if (matchMedia('(max-width: 1180px), (pointer: coarse) and (max-height: 500px)').matches) {
   map.once('load', () => {
     const a = document.querySelector('.maplibregl-ctrl-attrib');
     a?.classList.remove('maplibregl-compact-show');
@@ -280,6 +349,9 @@ if (matchMedia('(max-width: 640px), (pointer: coarse) and (max-height: 500px)').
   });
 }
 for (const b of document.querySelectorAll<HTMLElement>('#basemap-seg button')) b.classList.toggle('active', b.dataset.v === state.basemap);
+
+// (before anything on the map gets a click: while a cross-section is being drawn they're all its own)
+map.on('click', (e) => sectionClick(e));
 
 // Rotate/tilt are always available (right-drag, ctrl-drag, two-finger drag);
 // tilting the map switches to 3D by itself (see set3D below).
@@ -293,7 +365,7 @@ const labelBefore = () => {
 };
 const belowRadar = () => (map.getLayer('radar') ? 'radar' : labelBefore());
 const mosaicFrames = new RasterFrames(map, 'mosaic', belowRadar, { window: 30, maxzoom: 10 });
-const hrrrFrames = new RasterFrames(map, 'hrrr', belowRadar, { window: 4, maxzoom: 9, resampling: 'linear' });
+const hrrrFrames = new RasterFrames(map, 'hrrr', belowRadar, { window: 8, tileSize: 512, maxzoom: 8, resampling: 'linear' });
 const alerts = new AlertsLayer(map);
 // SPC convective outlooks, under the warnings
 const outlook = new OutlookLayer(map);
@@ -302,6 +374,9 @@ outlook.onUpdate = () => {
   renderToggles();
   renderOutlook();
 };
+// mesoscale discussions, between the two
+const discussions = new DiscussionLayer(map);
+discussions.onUpdate = () => renderToggles();
 const lightning = new Lightning(map, volumeLayer);
 const ocean = new OceanLayer();
 const night = new NightLayer();
@@ -311,6 +386,7 @@ const traffic = new TrafficLayer();
 if (import.meta.env.DEV) Object.assign(window, { __traffic: traffic });
 traffic.onStatus = () => renderToggles();
 map.on('click', 'traffic-pts', (e) => {
+  if (e.defaultPrevented) return;
   const p = e.features?.[0]?.properties as { k?: string; id?: string } | undefined;
   const html = p?.k && p.id ? traffic.describe(p.k, p.id) : null;
   if (!html || !p?.k || !p.id) return;
@@ -386,7 +462,7 @@ function attachOcean() {
   const order = map.getLayersOrder();
   const atId = layers[Math.max(at, 0)]?.id;
   const before = atId ? order[order.indexOf(atId) + 1] : order[0];
-  // day and night (satellite only: the light map is a plain cartographic one), under
+  // day and night (satellite only: the others are plain cartographic maps), under
   // the sea so the ocean shades over the night-lit imagery
   if (state.basemap === 'satellite') {
     try {
@@ -448,11 +524,13 @@ function attachOcean() {
 // sun; these match its zenith and horizon), and go back to the dark of space zoomed out.
 let skyKey = '';
 function applySky(force = true) {
-  const light = state.basemap === 'light';
-  let skyC: maplibregl.ExpressionSpecification | string = light ? '#cfd8e6' : '#0c0e13';
-  let horC: maplibregl.ExpressionSpecification | string = light ? '#eef2f7' : '#262a33';
-  let fogC: maplibregl.ExpressionSpecification | string = light ? '#e9edf2' : '#141416';
-  if (!light) {
+  let [skyC, horC, fogC]: (maplibregl.ExpressionSpecification | string)[] = {
+    satellite: ['#0c0e13', '#262a33', '#141416'],
+    gray: ['#2c2e32', '#55585d', '#55585d'],
+    dark: ['#0a0b0d', '#1d2024', '#121315'],
+    light: ['#cfd8e6', '#eef2f7', '#e9edf2'],
+  }[state.basemap];
+  if (state.basemap === 'satellite') {
     const c = map.getCenter();
     const sun = state.toggles.daynight ? sunLocal(sunEcef(night.time), c.lat, c.lng) : ([0.35, 0.3, 0.88] as [number, number, number]);
     const k = skyColors(sun);
@@ -545,7 +623,8 @@ function attachLayers() {
   mosaicFrames.reattach();
   hrrrFrames.reattach();
   alerts.attach();
-  outlook.attach('nws-alerts-fill-0');
+  discussions.attach('nws-alerts-fill-0');
+  outlook.attach('mesoscale-fill');
   lightning.attach();
   if (!map.getLayer(volumeLayer.id)) map.addLayer(volumeLayer);
   else map.moveLayer(volumeLayer.id);
@@ -633,6 +712,7 @@ let mapLoaded = false;
 map.on('load', () => {
   mapLoaded = true;
   alerts.start();
+  discussions.start();
   outlook.start();
   boot();
 });
@@ -713,6 +793,7 @@ function warmShaders() {
 }
 
 map.on('click', 'sites-dot', (e) => {
+  if (e.defaultPrevented) return;
   const id = e.features?.[0]?.properties?.id as string | undefined;
   const s = id ? SITE_BY_ID.get(id) : undefined;
   if (s) selectSite(s, false);
@@ -892,6 +973,11 @@ $('source-seg').addEventListener('click', (e) => {
 
 const TOGGLES: { key: keyof typeof state.toggles; label: string; meta?: () => string; siteOnly?: boolean }[] = [
   { key: 'alerts', label: 'NWS warnings', meta: () => (alertCount ? `${alertCount} active` : '') },
+  {
+    key: 'discussions',
+    label: 'Mesoscale discussions',
+    meta: () => (!state.toggles.discussions || discussions.ok === null ? 'severe storms · flash flooding' : discussions.active.length ? discussions.active.slice(0, 3).map((d) => d.name).join(', ') + (discussions.active.length > 3 ? ` +${discussions.active.length - 3}` : '') : discussions.ok ? 'none active' : 'unavailable right now'),
+  },
   { key: 'outlook', label: 'SPC outlooks', meta: () => (state.toggles.outlook ? outlookHeadline() : 'severe storms · fire weather') },
   { key: 'clouds', label: 'Satellite clouds (3D)', meta: () => (clouds.radar ? 'hidden under radar · ' : '') + (clouds.data.status ? `${clouds.data.status} · ${clouds.data.source || 'GOES'}` : 'GOES + GFS') },
   { key: 'buildings', label: '3D buildings', meta: () => `zoom 14+ · OpenStreetMap · ${MAPTILER_KEY ? 'MapTiler' : 'OpenFreeMap'}` },
@@ -968,6 +1054,7 @@ $('toggles').addEventListener('click', (e) => {
 });
 function applyToggles() {
   alerts.setVisible(state.toggles.alerts);
+  discussions.setVisible(state.toggles.discussions);
   outlook.setVisible(state.toggles.outlook);
   renderOutlook();
   ocean.on = state.toggles.ocean;
@@ -1077,9 +1164,75 @@ $<HTMLInputElement>('opacity').addEventListener('input', (e) => {
   hrrrFrames.setOpacity(state.opacity);
 });
 
+// ---------------------------------------------------------------------------
+// Reflectivity range: hides echo outside it everywhere reflectivity is drawn (single-site
+// scans, the nowcast, the mosaics, HRRR, the 3D volume and the clouds built from it)
+
+const dbzLo = $<HTMLInputElement>('dbz-lo');
+const dbzHi = $<HTMLInputElement>('dbz-hi');
+for (const el of [dbzLo, dbzHi]) {
+  el.min = String(DBZ_MIN);
+  el.max = String(DBZ_MAX);
+}
+{
+  const s = SCALES.reflectivity;
+  const at = (i: number) => DBZ_MIN + (i / 30) * (DBZ_MAX - DBZ_MIN);
+  $('dbz-track').style.background = `linear-gradient(90deg, ${Array.from({ length: 31 }, (_, i) => `rgb(${colorAt(s, at(i)).slice(0, 3)})`).join(', ')})`;
+}
+let dbzTimer = 0;
+/** put the range on everything drawn (the 3D clouds are rebuilt for it: once the slider settles) */
+function applyDbz() {
+  const [lo, hi] = state.dbz;
+  dbzLo.value = String(lo);
+  dbzHi.value = String(hi);
+  const pct = (v: number) => ((v - DBZ_MIN) / (DBZ_MAX - DBZ_MIN)) * 100;
+  $('dbz-cut-lo').style.width = `${pct(lo)}%`;
+  $('dbz-cut-hi').style.width = `${100 - pct(hi)}%`;
+  // with both handles at the top end, the lower one has to be the one you can grab
+  dbzLo.style.zIndex = pct(lo) > 50 ? '3' : '1';
+  $('dbz-out').textContent = rangeText(state.dbz);
+  $('dbz').classList.toggle('on', !isOpen(state.dbz));
+
+  const scale = SCALES.reflectivity;
+  if (PRODUCT_BY_ID.get(state.product)?.scale === scale.id)
+    for (const [key, vl] of valueLuts) if (radar.has(key)) radar.setLut(key, gateLut(buildColorLut(vl, scale), vl.values, state.dbz));
+  const address = (t: string) => gateTiles(t, state.dbz);
+  mosaicFrames.setAddress(address);
+  hrrrFrames.setAddress(address);
+  renderLegend();
+  player.style(volStyle());
+  clearTimeout(dbzTimer);
+  dbzTimer = window.setTimeout(() => {
+    player.setDbz(...limits(state.dbz));
+    updateSection();
+  }, 450);
+}
+function setDbz(r: DbzRange) {
+  if (r[0] === state.dbz[0] && r[1] === state.dbz[1]) return;
+  state.dbz = r;
+  applyDbz();
+  saveSettings();
+}
+dbzLo.addEventListener('input', () => {
+  const v = Math.min(+dbzLo.value, state.dbz[1] - 1);
+  dbzLo.value = String(v);
+  setDbz([v, state.dbz[1]]);
+});
+dbzHi.addEventListener('input', () => {
+  const v = Math.max(+dbzHi.value, state.dbz[0] + 1);
+  dbzHi.value = String(v);
+  setDbz([state.dbz[0], v]);
+});
+for (const el of [dbzLo, dbzHi]) el.addEventListener('change', writeSettings);
+$('dbz-out').addEventListener('click', () => setDbz([DBZ_MIN, DBZ_MAX]));
+
 // Graphics quality: Auto picks a tier from the GPU's name (WebGL reports it; the user
 // agent doesn't), then the ocean adapts its shading resolution to the frame rate.
-let gfxSetting = (localStorage.getItem('wxer.gfx') as GfxSetting | null) ?? 'auto';
+volumeLayer.water = () => ({ water: ocean.surface, solid: map.getLayer(buildings.id) ? buildings.cover : undefined });
+let gfxSetting: GfxSetting = savedGfx();
+/** the Volume panel's own resolution (0: as the graphics preset has it) */
+let volQuality = 0;
+let volGfx: GfxProfile['volume'];
 const gpu = gpuName(map.getCanvas().getContext('webgl2'));
 function applyGfx() {
   const tier = gfxSetting === 'auto' ? guessTier(gpu) : gfxSetting;
@@ -1090,19 +1243,28 @@ function applyGfx() {
   ocean.maxScale = p.ocean.max;
   ocean.fps = p.ocean.fps;
   ocean.stillScale = p.ocean.still;
-  const by = <T,>(high: T, balanced: T, low: T, ultra: T) => ({ high, balanced, low, ultra })[tier];
-  // (ultra: the march runs at 0.5 of a 1× canvas, the same pixels as Low's 0.35 of 1.25×
+  const by = <T,>(ultra: T, high: T, balanced: T, low: T, perf: T) => ({ ultra, high, balanced, low, perf })[tier];
+  // (perf: the march runs at 0.5 of a 1× canvas, the same pixels as Low's 0.35 of 1.25×
   // would be ~0.44; with the 2D sheet zoomed out it only marches close in)
-  clouds.scale = by(0.6, 0.5, 0.35, 0.5);
-  clouds.steps = by(56, 40, 28, 20);
-  clouds.lite = tier === 'ultra';
+  clouds.scale = by(0.85, 0.6, 0.5, 0.35, 0.5);
+  clouds.steps = by(90, 56, 40, 28, 20);
+  clouds.lite = tier === 'perf';
   // buildings: the upscaler's range (it adapts within it to frame times), the tile budget
   // and the shadow map
-  buildings.maxScale = by(1, 0.85, 0.6, 0.75);
-  buildings.minScale = by(0.6, 0.5, 0.4, 0.4);
-  buildings.maxTiles = by(64, 44, 28, 24);
-  buildings.shadowSize = by(2048, 2048, 1024, 1024);
-  document.documentElement.classList.toggle('gfx-ultra', tier === 'ultra');
+  buildings.maxScale = by(1, 1, 0.85, 0.6, 0.75);
+  buildings.minScale = by(0.75, 0.6, 0.5, 0.4, 0.4);
+  buildings.maxTiles = by(64, 64, 44, 28, 24);
+  buildings.shadowSize = by(2048, 2048, 2048, 1024, 1024);
+  volGfx = p.volume;
+  volumeLayer.quality = volQuality || volGfx.quality;
+  volumeLayer.moving = volGfx.moving;
+  volumeLayer.maxSteps = volGfx.steps;
+  volumeLayer.minStep = volGfx.step;
+  volumeLayer.detail = volGfx.detail;
+  volumeLayer.budget = volGfx.budget;
+  volumeLayer.bounce = volGfx.bounce;
+  volumeLayer.invalidate();
+  document.documentElement.classList.toggle('gfx-perf', tier === 'perf');
   for (const x of $('gfx-seg').querySelectorAll('button')) x.classList.toggle('active', (x as HTMLElement).dataset.v === gfxSetting);
   $('gfx-label').title = `${gpu || 'GPU unknown'} → ${tier}`;
   map.triggerRepaint();
@@ -1111,7 +1273,7 @@ $('gfx-seg').addEventListener('click', (e) => {
   const b = (e.target as HTMLElement).closest('button');
   if (!b?.dataset.v) return;
   gfxSetting = b.dataset.v as GfxSetting;
-  localStorage.setItem('wxer.gfx', gfxSetting);
+  saveGfx(gfxSetting);
   applyGfx();
 });
 applyGfx();
@@ -1125,12 +1287,14 @@ $('basemap-seg').addEventListener('click', (e) => {
   setBasemap(state.basemap);
 });
 
-async function setBasemap(name: string) {
+async function setBasemap(name: Basemap) {
   const def = BASEMAPS[name];
   try {
     const style = typeof def === 'function' ? await def() : def;
     if (state.basemap !== name) return; // switched again meanwhile
-    map.setStyle(style, { transformStyle: (_prev, next) => ({ ...next, projection: GLOBE_PROJECTION as unknown as maplibregl.ProjectionSpecification }) });
+    // (built afresh: the gray and dark maps differ only in colours, and a diff between them
+    // would drop our layers without the 'style.load' that puts them back)
+    map.setStyle(style, { diff: false, transformStyle: (_prev, next) => ({ ...next, projection: GLOBE_PROJECTION as unknown as maplibregl.ProjectionSpecification }) });
   } catch (e) {
     console.error(e);
     toast('Basemap unavailable');
@@ -1334,6 +1498,10 @@ async function loadTimeline(opts: { keepPosition?: boolean } = {}) {
     firstTimelineDone = true;
   }
   if (gen !== state.generation) return;
+  // forecast frames the clock has caught up with
+  const newest = state.obs[state.obs.length - 1]?.time;
+  if (state.forecastKind === 'hrrr' && newest) state.forecast = state.forecast.filter((f) => f.time > newest);
+  renderModel();
   // choose position
   const frames = allFrames();
   let idx = state.obs.length - 1;
@@ -1393,7 +1561,8 @@ async function decodeAll(gen: number) {
         products.set(f.key, p);
         const vl = buildValueLut(p);
         valueLuts.set(f.key, vl);
-        radar.upload(f.key, toRenderFrame(p), buildColorLut(vl, scale));
+        const lut = buildColorLut(vl, scale);
+        radar.upload(f.key, toRenderFrame(p), scale.id === 'reflectivity' ? gateLut(lut, vl.values, state.dbz) : lut);
         f.status = 'ok';
       } catch (e) {
         f.status = 'err';
@@ -1408,10 +1577,58 @@ async function decodeAll(gen: number) {
     }),
   );
   if (gen === state.generation) setStatus(`${total} scans`);
+  void sharpenCC();
   // trim decoded product cache to the current window
   const keep = new Set(state.obs.map((f) => f.key));
   for (const k of [...products.keys()]) if (!keep.has(k)) products.delete(k);
 }
+
+/**
+ * CC at the radar's own 0.5° (src/level2/sharpCC.ts), one scan at a time: the one on
+ * screen first, then the rest of the loop, newest first. On a phone, or for dates only
+ * the full archived volumes cover (megabytes each), just the one on screen.
+ */
+let sharpCC: SharpCC | null = null;
+let sharpening = false;
+/** when to go on after the raw feed couldn't be reached */
+let sharpAfter = 0;
+const sharpTries = new Map<string, number>();
+const isSharp = (key: string | undefined) => {
+  const p = key ? products.get(key) : undefined;
+  return p?.kind === 'radial' && p.nRadials >= 720;
+};
+const lightLoad = matchMedia('(pointer: coarse)').matches || !!(navigator as { connection?: { saveData?: boolean } }).connection?.saveData;
+async function sharpenCC() {
+  if (sharpening || exporting || Date.now() < sharpAfter || state.mode !== 'site' || !state.site || PRODUCT_BY_ID.get(state.product)?.scale !== 'cc') return;
+  const wanted = (f: TFrame | undefined): f is TFrame =>
+    !!f && f.kind === 'obs' && f.status === 'ok' && products.has(f.key) && !isSharp(f.key) && (sharpTries.get(f.key) ?? 0) < 2;
+  const shown = allFrames()[state.index];
+  const f = !state.playing && wanted(shown) ? shown : lightLoad ? undefined : [...state.obs].reverse().slice(0, 45).find((x) => Date.now() - x.time < FEED_MS && wanted(x));
+  if (!f) return;
+  sharpening = true;
+  sharpTries.set(f.key, (sharpTries.get(f.key) ?? 0) + 1);
+  try {
+    const p = products.get(f.key)!, vl = valueLuts.get(f.key)!, lut = radar.getLut(f.key);
+    const s = p.kind === 'radial' && lut ? await (sharpCC ??= new SharpCC(level2)).load(state.site.id, p, f.time, vl.values) : null;
+    if (!s) sharpTries.set(f.key, 2);
+    else if (state.obs.some((x) => x.key === f.key) && products.get(f.key) === p) {
+      products.set(f.key, s);
+      radar.upload(f.key, s, lut!);
+      if (allFrames()[state.index]?.key === f.key) {
+        updateTitle();
+        renderLegend();
+        refreshInspector();
+      }
+    }
+  } catch (e) {
+    console.warn('sharp CC failed', f.key, e); // (the Level III picture stays)
+    sharpAfter = Date.now() + 30000;
+  }
+  sharpening = false;
+  void sharpenCC();
+}
+/** a product's resolution as shown now */
+const resNow = (p: { scale: string; res: string }) => (p.scale === 'cc' && isSharp(allFrames()[state.index]?.key) ? '0.25 km × 0.5°' : p.res);
 
 // Mosaic underlay beyond the single-site range
 let underlayKey = '';
@@ -1480,6 +1697,8 @@ function showIndex(i: number) {
   }
   hrrrFrames.show(f.kind === 'hrrr' ? f.rasterIndex! : -1);
   updateSweep();
+  void sharpenCC();
+  if (state.mode === 'site' && PRODUCT_BY_ID.get(state.product)?.scale === 'cc') updateTitleText();
   scheduleVolume();
   updateTimeUI();
   renderLegend();
@@ -1489,6 +1708,9 @@ function showIndex(i: number) {
 // ---------------------------------------------------------------------------
 // Live sweep: a rotating beam over the latest scan; when a new volume arrives
 // it is painted in behind the beam over one revolution.
+
+/** a video of the timeline is being made (src/export): the app keeps its hands off the map */
+let exporting = false;
 
 let sweepShownKey: string | null = null;
 function updateSweep() {
@@ -1501,6 +1723,7 @@ function updateSweep() {
     state.mode === 'site' &&
     state.archiveEnd === null &&
     state.toggles.sweep &&
+    !exporting &&
     !volumeLayer.visible &&
     !state.playing &&
     !dragging &&
@@ -1638,6 +1861,8 @@ function pause() {
   updateSweep();
   scheduleVolume();
 }
+/** when playback began waiting for the next picture */
+let waitingSince = 0;
 function tick() {
   if (!state.playing) return;
   const frames = allFrames();
@@ -1645,6 +1870,17 @@ function tick() {
   if (next >= frames.length) next = 0;
   // skip frames still loading
   for (let k = 0; k < frames.length && frames[next].status !== 'ok'; k++) next = (next + 1) % frames.length;
+  // pictures from a server: hold this one until the next has come (or it's clear it won't)
+  const pictures = frames[next].kind === 'hrrr' ? hrrrFrames : state.mode === 'mosaic' && frames[next].kind === 'obs' ? mosaicFrames : null;
+  if (pictures) {
+    waitingSince ||= performance.now();
+    const here = mosaicFrames.ready && hrrrFrames.ready;
+    if (!(pictures.prime(frames[next].rasterIndex!) && here) && performance.now() - waitingSince < 12000) {
+      playTimer = window.setTimeout(tick, 60);
+      return;
+    }
+  }
+  waitingSince = 0;
   showIndex(next);
   const atEnd = next === frames.length - 1 || next === state.obs.length - 1;
   playTimer = window.setTimeout(tick, atEnd ? 1400 : 1000 / state.fps);
@@ -1695,20 +1931,52 @@ archiveInput.addEventListener('change', () => {
   });
   loadTimeline();
 });
-// phones: the player's options (history, speed, archive) behind a button
-$('btn-opts').addEventListener('click', (e) => {
-  e.stopPropagation();
-  const zone = $('timeline');
-  const open = zone.classList.toggle('opts-open');
-  $('btn-opts').setAttribute('aria-expanded', String(open));
-});
-document.addEventListener('pointerdown', (e) => {
-  const zone = $('timeline');
-  if (zone.classList.contains('opts-open') && !zone.contains(e.target as Node)) {
-    zone.classList.remove('opts-open');
-    $('btn-opts').setAttribute('aria-expanded', 'false');
+// the player's ⋯ menu: history, speed, archive, render
+{
+  // the lists' choices as buttons, all in sight
+  for (const id of ['tl-range', 'tl-speed']) {
+    const sel = $<HTMLSelectElement>(id);
+    const seg = document.createElement('div');
+    seg.className = 'mini-seg';
+    for (const o of sel.options) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = o.text;
+      b.dataset.v = o.value;
+      b.addEventListener('click', () => {
+        if (sel.value === o.value) return;
+        sel.value = o.value;
+        sel.dispatchEvent(new Event('change'));
+        syncOpts();
+      });
+      seg.append(b);
+    }
+    sel.after(seg);
   }
-});
+}
+function syncOpts() {
+  for (const b of $('tl-opts').querySelectorAll<HTMLElement>('.mini-seg button')) {
+    const on = b.dataset.v === b.closest('.opt')!.querySelector('select')!.value;
+    b.classList.toggle('active', on);
+    b.setAttribute('aria-pressed', String(on));
+  }
+}
+function openOpts(open: boolean) {
+  if (open) syncOpts();
+  $('timeline').classList.toggle('opts-open', open);
+  $('btn-opts').setAttribute('aria-expanded', String(open));
+}
+const optsOpen = () => $('timeline').classList.contains('opts-open');
+$('btn-opts').addEventListener('click', () => openOpts(!optsOpen()));
+document.addEventListener('pointerdown', (e) => {
+  if (optsOpen() && !(e.target as HTMLElement).closest('#tl-opts, #btn-opts')) openOpts(false);
+}, true);
+window.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape' || !optsOpen()) return;
+  e.stopImmediatePropagation();
+  openOpts(false);
+  $('btn-opts').focus();
+}, true);
 $('btn-live').addEventListener('click', () => {
   if (state.archiveEnd === null) {
     showIndex(state.obs.length - 1);
@@ -1727,7 +1995,7 @@ $('btn-live').addEventListener('click', () => {
 let refreshTick = 0;
 setInterval(() => {
   refreshTick++;
-  if (state.archiveEnd !== null || dragging) return;
+  if (state.archiveEnd !== null || dragging || exporting) return;
   // single-site scans arrive every few minutes: poll faster so the sweep shows them promptly
   if (state.mode !== 'site' && refreshTick % 3 !== 0) return;
   const before = state.obs[state.obs.length - 1]?.time;
@@ -1743,6 +2011,7 @@ setInterval(() => {
 window.addEventListener('keydown', (e) => {
   if ((e.target as HTMLElement).tagName === 'INPUT' || (e.target as HTMLElement).tagName === 'SELECT') return;
   if (e.ctrlKey || e.metaKey || e.altKey) return;
+  if (document.querySelector('dialog[open]')) return; // reading a warning
   // Shift + letter: a product; Shift + 1…4: a tilt (by e.code: Shift+1 types "!")
   if (e.shiftKey) {
     const digit = /^Digit([1-4])$/.exec(e.code);
@@ -1819,7 +2088,7 @@ function updateTitleText() {
   } else if (state.site) {
     const p = PRODUCT_BY_ID.get(state.product)!;
     $('title-main').textContent = `${state.site.id} · ${state.site.name}`;
-    $('title-sub').textContent = `${p.name.toLowerCase()}${p.tilt ? ' · ' + p.tilt.toLowerCase() : ''} · ${p.res} · ${p.id}`;
+    $('title-sub').textContent = `${p.name.toLowerCase()}${p.tilt ? ' · ' + p.tilt.toLowerCase() : ''} · ${resNow(p)} · ${p.id}`;
   } else {
     $('title-main').textContent = 'Single Site';
     $('title-sub').textContent = 'Choose a radar';
@@ -1827,68 +2096,114 @@ function updateTitleText() {
 }
 
 // ---------------------------------------------------------------------------
-// Legend
+// Legend: a strip of the colours along the bottom edge of the window, its numbers on it
 
 function renderLegend() {
   const el = $('legend');
   const before = el.innerHTML;
-  renderLegendInner(el);
+  const name = renderLegendInner(el);
+  el.title = name;
+  // (everything at the bottom sits above the strip while there is one)
+  document.documentElement.classList.toggle('has-legend', !!el.innerHTML);
   if (el.innerHTML !== before && el.innerHTML) replay(el, 'swap', 500);
 }
-function renderLegendInner(el: HTMLElement) {
-  if (state.none) {
-    setHTML(el, '');
-    return;
-  }
+/** draws it, and returns what it's the legend of */
+function renderLegendInner(el: HTMLElement): string {
   const f = allFrames()[state.index];
-  if (f?.kind === 'hrrr') {
-    setHTML(el, `<div class="legend-title"><span>HRRR simulated reflectivity · run ${fmtTime(hrrrInit)} (${new Date(hrrrInit).toISOString().slice(11, 13)}Z)</span><span>dBZ</span></div>
-      <img src="${mosaicLegendUrl('conus_bref_qcd')}" alt="" style="filter:saturate(.95)" />`);
-    return;
+  if (!state.none && f?.kind === 'hrrr') {
+    setHTML(el, mosaicLegend('conus_bref_qcd'));
+    return `HRRR simulated reflectivity (dBZ) · run ${fmtTime(hrrrInit)} (${new Date(hrrrInit).toISOString().slice(11, 13)}Z)`;
   }
-  if (state.mode === 'mosaic' && f?.kind !== 'nowcast') {
+  if (!state.none && state.mode === 'mosaic' && f?.kind !== 'nowcast') {
     if (state.archiveEnd) {
-      setHTML(el, `<div class="legend-title"><span>IEM N0Q composite reflectivity</span><span>dBZ</span></div>${gradientLegend('reflectivity')}`);
-      return;
+      setHTML(el, gradientLegend('reflectivity'));
+      return 'IEM N0Q composite reflectivity (dBZ)';
     }
     const m = MOSAICS.find((x) => x.id === state.mosaic)!;
-    setHTML(el, `<div class="legend-title"><span>${m.name} · NWS</span><span>${m.id === 'neet' ? 'kft' : m.id === 'ptype' ? '' : 'dBZ'}</span></div><img src="${mosaicLegendUrl(m.layer)}" alt="" />`);
-    return;
+    setHTML(el, mosaicLegend(m.layer));
+    return `${m.name} · NWS`;
   }
-  const p = PRODUCT_BY_ID.get(state.product);
+  const p = state.none ? undefined : PRODUCT_BY_ID.get(state.product);
   if (!p) {
     setHTML(el, '');
-    return;
+    return '';
   }
   const scale = SCALES[p.scale];
-  if (scale.categories) {
-    setHTML(el, `<div class="legend-title"><span>${p.name}</span></div><div class="legend-cats">${scale.categories
-      .map((c) => `<span title="${c.label}"><i style="background:${c.color}"></i>${c.short}</span>`)
-      .join('')}</div>`);
-  } else setHTML(el, `<div class="legend-title"><span>${p.name} · ${p.res}</span><span>${scale.units}</span></div>${gradientLegend(p.scale)}`);
+  setHTML(el, scale.categories ? catLegend(scale.categories) : gradientLegend(p.scale));
+  return `${p.name}${scale.units ? ` (${scale.units})` : ''}`;
 }
 
+/** shades the parts of a reflectivity legend outside the dBZ range */
+function legendCuts(pos: (dbz: number) => number): string {
+  const [lo, hi] = limits(state.dbz);
+  const pct = (v: number) => (Math.max(0, Math.min(1, pos(v))) * 100).toFixed(1);
+  return (
+    (Number.isFinite(lo) ? `<i class="legend-cut" style="left:0;width:${pct(lo)}%"></i>` : '') +
+    (Number.isFinite(hi) ? `<i class="legend-cut" style="left:${pct(hi)}%;right:0"></i>` : '')
+  );
+}
+function legendTicks(ticks: number[], pos: (v: number) => number, units: string): string {
+  // (one at either end would be cut off, or sit under the unit)
+  const at = ticks.map((t) => [t, pos(t) * 100]).filter(([, x]) => x > 1.5 && x < 96.5);
+  return at.map(([t, x]) => `<span${x > 88 ? ' class="end"' : ''} style="left:${x.toFixed(2)}%">${t}</span>`).join('') + (units ? `<b>${units}</b>` : '');
+}
 function gradientLegend(key: string) {
   const scale = SCALES[key];
-  const ticks = scale.ticks.map((t) => `<span style="left:${legendPos(scale, t) * 100}%">${t}</span>`).join('');
-  return `<div class="legend-bar" style="background:${cssGradient(scale)}"></div><div class="legend-ticks">${ticks}</div>`;
+  const pos = (v: number) => legendPos(scale, v);
+  return `<div class="legend-bar" style="background-image:${cssGradient(scale)}"></div>${key === 'reflectivity' ? legendCuts(pos) : ''}${legendTicks(scale.ticks, pos, scale.units)}`;
+}
+/**
+ * The NWS's own legend picture: 500 px of colours with its numbers drawn under them. Only
+ * the colours are shown (style.css), with our numbers where those colours change: 5 px per
+ * dBZ from 25 below zero; echo tops 1/70 of the width per kft, the last ten at half that.
+ */
+function mosaicLegend(layer: string): string {
+  if (layer === 'conus_pcpn_typ') return catLegend(PTYPES);
+  const bar = `<div class="legend-bar nws" style="background-image:url('${mosaicLegendUrl(layer)}')"></div>`;
+  if (/_neet_/.test(layer)) return bar + legendTicks([10, 20, 30, 40, 50, 60, 70], (v) => Math.min(v, 60) / 70 + Math.max(0, v - 60) / 140, 'kft');
+  const pos = (v: number) => (v * 5 + 126) / 500;
+  return bar + legendCuts(pos) + legendTicks([-20, -10, 0, 10, 20, 30, 40, 50, 60, 70], pos, 'dBZ');
+}
+/** the NWS precipitation types, in its legend's order and colours */
+const PTYPES = [
+  { color: '#0450a4', label: 'Warm stratiform rain', short: 'WS' },
+  { color: '#c8c8c8', label: 'Snow', short: 'S' },
+  { color: '#ff3232', label: 'Convective rain', short: 'C' },
+  { color: '#960096', label: 'Hail', short: 'H' },
+  { color: '#6effff', label: 'Cool stratiform rain', short: 'CS' },
+  { color: '#00f900', label: 'Tropical/stratiform mix', short: 'ST' },
+  { color: '#009700', label: 'Tropical/convective mix', short: 'CT' },
+];
+/** kinds of things: equal blocks, named in full where there's room */
+function catLegend(cats: { color: string; label: string; short: string }[]): string {
+  const cells = cats.map((c) => {
+    const [r, g, b] = [1, 3, 5].map((i) => parseInt(c.color.slice(i, i + 2), 16));
+    const light = r * 0.3 + g * 0.59 + b * 0.11 > 140;
+    return `<span class="${light ? 'light' : ''}" style="background:${c.color}" title="${c.label}"><u>${c.label}</u><s>${c.short}</s></span>`;
+  });
+  return `<div class="legend-cats${cats.length > 8 ? ' many' : ''}">${cells.join('')}</div>`;
 }
 
 // ---------------------------------------------------------------------------
 // Inspector
 
 const inspector = $('inspector');
-let lastMouse: { x: number; y: number; lngLat: maplibregl.LngLat } | null = null;
+let lastMouse: { x: number; y: number } | null = null;
 // Mice can report far faster than the display refreshes: sample once per frame.
 let inspectorRaf = 0;
-map.on('mousemove', (e) => {
-  lastMouse = { x: e.point.x, y: e.point.y, lngLat: e.lngLat };
-  if (!probeOn || inspectorRaf) return;
+function inspectSoon() {
+  if (!probeOn || !lastMouse || inspectorRaf) return;
   inspectorRaf = requestAnimationFrame(() => {
     inspectorRaf = 0;
     refreshInspector();
   });
+}
+map.on('mousemove', (e) => {
+  lastMouse = { x: e.point.x, y: e.point.y };
+  inspectSoon();
 });
+// (the map can move under a mouse that doesn't)
+map.on('move', inspectSoon);
 map.getCanvasContainer().addEventListener('mouseleave', () => {
   lastMouse = null;
   inspector.classList.add('hidden');
@@ -1900,49 +2215,155 @@ function setProbe(on: boolean) {
   probeOn = on;
   localStorage.setItem('wxer.probe', on ? '1' : '0');
   $('tool-probe').classList.toggle('on', on);
+  document.body.classList.toggle('probing', on);
   refreshInspector();
 }
 $('tool-probe').addEventListener('click', () => setProbe(!probeOn));
 $('tool-probe').classList.toggle('on', probeOn);
+document.body.classList.toggle('probing', probeOn);
 
-function refreshInspector() {
-  const f = allFrames()[state.index];
-  if (!probeOn || !lastMouse || !f || (f.kind !== 'obs' && f.kind !== 'nowcast') || (state.mode === 'mosaic' && f.kind === 'obs')) {
-    inspector.classList.add('hidden');
-    return;
-  }
-  const fr = radar.getFrame(f.key);
-  const vl = valueLuts.get(f.key);
+interface Reading {
+  text: string;
+  color?: string;
+  note: string;
+}
+const rgb = (c: ArrayLike<number>) => `rgb(${c[0]}, ${c[1]}, ${c[2]})`;
+const feet = (km: number) => `${(Math.round((km * 3280.84) / 100) * 100).toLocaleString()} ft`;
+const NO_ECHO: Reading = { text: 'No echo', note: '' };
+
+/** the scan on screen at a place (null: outside it, or none) */
+function readScan(lng: number, lat: number): (Reading & { empty: boolean }) | null {
   const p = PRODUCT_BY_ID.get(state.product);
-  if (!fr || !vl || !p) {
-    inspector.classList.add('hidden');
-    return;
+  if (!radar.currentKey || state.none || !p) return null;
+  // a new scan is painted in over the one before it, either side of the beam
+  const at = (key: string | null) => (key ? { key, fr: radar.getFrame(key), vl: valueLuts.get(key), lut: radar.getLut(key) } : null);
+  let k = at(radar.currentKey);
+  let s = k?.fr && sampleFrame(k.fr, lng, lat);
+  if (s && radar.revealing) {
+    k = at(radar.shownAt((s.azDeg * Math.PI) / 180));
+    s = k?.fr && sampleFrame(k.fr, lng, lat);
   }
-  const s = sampleFrame(fr, lastMouse.lngLat.lng, lastMouse.lngLat.lat);
-  if (!s) {
-    inspector.classList.add('hidden');
-    return;
-  }
+  if (!s || !k?.vl || !k.lut) return null;
   const scale = SCALES[p.scale];
-  const v = vl.values[s.level];
-  let val: string;
-  let sw = '';
-  if (vl.rf[s.level]) {
-    val = 'Range folded';
-    sw = scale.rangeFoldColor ?? '#6b3fa0';
-  } else if (Number.isNaN(v)) val = 'No echo';
-  else {
-    val = formatValue(v, scale);
-    const [r, g, b] = colorAt(scale, v);
-    sw = `rgb(${r},${g},${b})`;
+  const v = k.vl.values[s.level];
+  const note = `${(s.rangeKm * 0.621371).toFixed(1)} mi · ${Math.round(s.azDeg) % 360}°${Number.isNaN(s.beamKm) ? '' : ` · beam ${feet(s.beamKm)}`}`;
+  if (k.vl.rf[s.level]) return { text: 'Range folded', color: scale.rangeFoldColor ?? '#6b3fa0', note, empty: false };
+  if (Number.isNaN(v)) return { text: 'No echo', note, empty: true };
+  // (echo that isn't drawn: too weak for the colours, or outside the dBZ range)
+  if (!k.lut[s.level * 4 + 3]) return { text: 'No echo', note: `${formatValue(v, scale)}, not drawn`, empty: true };
+  return { text: formatValue(v, scale), color: rgb(k.lut.subarray(s.level * 4)), note, empty: false };
+}
+
+/** the strongest echo the 3D volume shows along the line of sight through a screen point */
+let volLook: { tilts: number[]; lk: Float32Array } | null = null;
+function readVolume(x: number, y: number): Reading | null {
+  const v = player.primary, seen = volumeLayer.seen;
+  if (!vol.on || !volumeLayer.visible || !v || !seen) return null;
+  const el = map.getCanvas();
+  const s = sight(seen.inv, (x / el.clientWidth) * 2 - 1, 1 - (y / el.clientHeight) * 2);
+  const R = v.maxRangeKm, ground = volumeLayer.groundKm({ lat: v.lat, lon: v.lon, antKm: v.antennaM / 1000 });
+  const span = s && inside(s, [-R, -R, ground], [R, R, 20]);
+  if (!s || !span) return null;
+  if (volLook?.tilts !== v.tilts) volLook = { tilts: v.tilts, lk: tiltLookup(v.tilts) };
+  const f = FIELDS[vol.field], th = vol.th[vol.field], [lo, hi] = limits(state.dbz);
+  const show = (val: number) => (f.mix ? (val >= Math.max(5, lo) && val <= hi ? val + 40 : 0) : f.moment === 'REF' && (val < lo || val > hi) ? 0 : f.alpha(val, th));
+  // with a slice cut through it, the near side of the slice is gone
+  const cut = volumeLayer.clip?.map(([lon, lat]) => [(lon - v.lon) * 111.19 * Math.cos((v.lat * Math.PI) / 180), (lat - v.lat) * 111.19]);
+  const side = (px: number, py: number) => (cut ? (cut[1][0] - cut[0][0]) * (py - cut[0][1]) - (cut[1][1] - cut[0][1]) * (px - cut[0][0]) : 0);
+  const near = side(s.from[0], s.from[1]);
+  let best = 0, code = 0, height = 0;
+  const N = 500;
+  for (let i = 0; i < N; i++) {
+    const t = span[0] + ((span[1] - span[0]) * (i + 0.5)) / N;
+    const [px, py, pz] = [0, 1, 2].map((k) => s.from[k] + s.dir[k] * t);
+    if (cut && side(px, py) * near > 0) continue;
+    const d = Math.hypot(px, py), az = (Math.atan2(px, py) * 180) / Math.PI;
+    const c = sampleVolume(v, f.moment, volLook.lk, az, d, pz);
+    if (c < 2) continue;
+    const a = show(f.value(c));
+    if (a <= best) continue;
+    if (f.maskDbz !== null) {
+      const z = sampleVolume(v, 'REF', volLook.lk, az, d, pz);
+      if (z < 2 || FIELDS.ref.value(z) < f.maskDbz) continue;
+    }
+    best = a;
+    code = c;
+    height = pz;
   }
-  const mi = s.rangeKm * 0.621371;
-  const beam = Number.isNaN(s.beamKm) ? '' : ` · beam ${Math.round((s.beamKm * 3280.84) / 100) * 100} ft`;
-  inspector.innerHTML = `<div class="v">${sw ? `<span class="sw" style="background:${sw}"></span>` : ''}${val}</div>
-    <div class="m">${mi.toFixed(1)} mi · ${Math.round(s.azDeg)}°${beam}</div>`;
-  inspector.style.left = `${lastMouse.x}px`;
-  inspector.style.top = `${lastMouse.y}px`;
-  inspector.classList.remove('hidden');
+  if (!best) return null;
+  const val = f.value(code);
+  return { text: f.mix ? FIELDS.ref.fmt(val) : f.fmt(val), color: rgb(colorAt(f.mix ? SCALES.reflectivity : f.scale, val)), note: `strongest in line · ${feet(height)} up` };
+}
+
+/** a server-drawn picture (the national mosaics, HRRR) at a place */
+async function readPicture(set: NonNullable<RasterFrames['shown']>, lng: number, lat: number, what: string): Promise<Reading> {
+  const layer = state.mode === 'mosaic' && !state.archiveEnd && what !== 'HRRR forecast' ? MOSAICS.find((x) => x.id === state.mosaic)!.layer : '';
+  const tops = /_neet_/.test(layer), types = layer === 'conus_pcpn_typ';
+  const t = await tileValue(set, map.getZoom(), lng, lat, tops || types ? mosaicLegendUrl(layer) : undefined);
+  if (!t) return { ...NO_ECHO, note: what };
+  const color = rgb(t.rgb);
+  if (types) {
+    const off = (c: string) => [1, 3, 5].reduce((d, i, k) => d + (parseInt(c.slice(i, i + 2), 16) - t.rgb[k]) ** 2, 0);
+    return { text: PTYPES.reduce((a, b) => (off(b.color) < off(a.color) ? b : a)).label, color, note: what };
+  }
+  if (tops) {
+    const kft = t.v * 70 <= 60 ? t.v * 70 : 60 + (t.v - 60 / 70) * 140;
+    return { text: `${Math.round(kft)},000 ft`, color, note: what };
+  }
+  const [lo, hi] = limits(state.dbz);
+  if (t.v < lo || t.v > hi) return { text: 'No echo', note: `${Math.round(t.v)} dBZ, not drawn` };
+  return { text: `${Math.round(t.v)} dBZ`, color, note: what };
+}
+
+/** what's drawn at a screen point, topmost first */
+async function readAt(x: number, y: number): Promise<Reading | null> {
+  const f = allFrames()[state.index];
+  if (state.none || !f) return null;
+  const ground = map.unproject([x, y]).wrap();
+  const in3d = readVolume(x, y);
+  if (in3d) return in3d;
+  let scan: ReturnType<typeof readScan> = null;
+  if (radar.opacity > 0) {
+    const on = radar.surfaceAt(x, y, ground);
+    if (on !== null) scan = readScan(...(on ?? ([ground.lng, ground.lat] as [number, number])));
+  }
+  if (scan && !scan.empty) return scan;
+  const hrrr = hrrrFrames.shown, mosaic = mosaicFrames.shown;
+  if (hrrr) return readPicture(hrrr, ground.lng, ground.lat, 'HRRR forecast');
+  if (mosaic) {
+    const m = await readPicture(mosaic, ground.lng, ground.lat, state.mode === 'site' || state.archiveEnd ? 'National mosaic' : MOSAICS.find((q) => q.id === state.mosaic)!.name);
+    if (m.color || !scan) return m;
+  }
+  return scan ?? (vol.on ? NO_ECHO : null);
+}
+
+let reading = false, readAgain = false;
+async function refreshInspector() {
+  // (one at a time: a picture may have to be fetched first)
+  if (reading) return void (readAgain = true);
+  reading = true;
+  do {
+    readAgain = false;
+    const m = lastMouse;
+    let r: Reading | null = null;
+    // (a picture that has to be fetched first: not the last place's value meanwhile)
+    const slow = window.setTimeout(() => setHTML(inspector, '<div class="v">Reading…</div>'), 120);
+    if (probeOn && m) r = await readAt(m.x, m.y).catch(() => null);
+    clearTimeout(slow);
+    if (!probeOn || !lastMouse || !m || !r) {
+      inspector.classList.add('hidden');
+      continue;
+    }
+    setHTML(inspector, `<div class="v">${r.color ? `<span class="sw" style="background:${r.color}"></span>` : ''}${r.text}</div>${r.note ? `<div class="m">${r.note}</div>` : ''}`);
+    inspector.classList.remove('hidden');
+    // beside the cursor, on whichever side there's room
+    const { offsetWidth: w, offsetHeight: h } = inspector;
+    const el = map.getCanvas();
+    inspector.style.left = `${lastMouse.x + (lastMouse.x + 22 + w > el.clientWidth - 8 ? -22 - w : 22)}px`;
+    inspector.style.top = `${lastMouse.y + (lastMouse.y + 22 + h > el.clientHeight - 30 ? -22 - h : 22)}px`;
+  } while (readAgain);
+  reading = false;
+  if (probeOn && lastMouse && radar.revealing) setTimeout(inspectSoon, 200);
 }
 
 // ---------------------------------------------------------------------------
@@ -1951,6 +2372,8 @@ function refreshInspector() {
 // (tilting the map) doesn't open it.
 
 const ICON = {
+  sounding: '<svg viewBox="0 0 24 24"><path d="M4 3.5v17h16" /><path d="M15 17.5 12.5 13l1.5-3-4-6M10 17.5 8 13.5l.5-3" /></svg>',
+  text: '<svg viewBox="0 0 24 24"><rect x="5" y="3.5" width="14" height="17" rx="2.5" /><path d="M8.5 8.5h7M8.5 12h7M8.5 15.5h4" /></svg>',
   radar: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="2" /><path d="M7.8 16.2a6 6 0 0 1 0-8.4M16.2 7.8a6 6 0 0 1 0 8.4M5 19a10 10 0 0 1 0-14M19 5a10 10 0 0 1 0 14" /></svg>',
   train: '<svg viewBox="0 0 24 24"><rect x="6" y="3.5" width="12" height="13" rx="3" /><path d="M6 10.5h12M9.5 13.8h.01M14.5 13.8h.01M9 16.5 7 20.5M15 16.5l2 4" /></svg>',
   plane: '<svg viewBox="0 0 24 24"><path d="M12 3.5c.9 0 1.4 1 1.4 2.2v4.6l6.6 3.9v1.9l-6.6-2v4l2 1.6v1.6L12 20.5l-3.4.8v-1.6l2-1.6v-4l-6.6 2v-1.9l6.6-3.9V5.7c0-1.2.5-2.2 1.4-2.2z" /></svg>',
@@ -1977,17 +2400,9 @@ function fmtCoord(lon: number, lat: number): string {
 
 /** the shown single-site scan's value at a point ("42 dBZ"), when there is one */
 function radarValueAt(lng: number, lat: number): string | null {
-  const f = allFrames()[state.index];
-  if (state.none || !f || (f.kind !== 'obs' && f.kind !== 'nowcast') || (state.mode === 'mosaic' && f.kind === 'obs')) return null;
-  const fr = radar.getFrame(f.key);
-  const vl = valueLuts.get(f.key);
   const p = PRODUCT_BY_ID.get(state.product);
-  if (!fr || !vl || !p) return null;
-  const s = sampleFrame(fr, lng, lat);
-  if (!s) return null;
-  const v = vl.values[s.level];
-  if (vl.rf[s.level]) return `${p.name}: range folded`;
-  return Number.isNaN(v) ? null : `${p.name}: ${formatValue(v, SCALES[p.scale])}`;
+  const r = readScan(lng, lat);
+  return r && p && !r.empty ? `${p.name}: ${r.text.toLowerCase() === 'range folded' ? 'range folded' : r.text}` : null;
 }
 
 /** wait (up to ms) for something to become true, checking twice a second */
@@ -2053,7 +2468,8 @@ function openMapMenu(x: number, y: number, lngLat: maplibregl.LngLat, point: map
   }
   if (state.toggles.outlook) {
     const os = map.queryRenderedFeatures(point, { layers: layers(['spc-outlook-fill']) });
-    const top = os[os.length - 1]?.properties as { LABEL?: string; LABEL2?: string } | undefined;
+    // (the highest risk there, not the broad area under it)
+    const top = os.map((f) => f.properties as { LABEL?: string; LABEL2?: string; _order?: number }).sort((a, b) => Number(b._order) - Number(a._order))[0];
     if (top) lines.push(`Day ${state.outlook.day} outlook: ${top.LABEL2 || top.LABEL}`);
   }
   const rv = radarValueAt(lng, lat);
@@ -2061,7 +2477,7 @@ function openMapMenu(x: number, y: number, lngLat: maplibregl.LngLat, point: map
 
   const site = nearestSite(lng, lat);
   const viewing = state.mode === 'site' && state.site?.id === site.id && !state.none;
-  const entries: MenuEntry[] = [{ header: fmtCoord(lng, lat), lines }];
+  const entries: MenuEntry[] = [];
   entries.push({
     icon: ICON.radar,
     label: viewing ? `Viewing ${site.id} radar` : `View ${site.id} radar`,
@@ -2084,14 +2500,15 @@ function openMapMenu(x: number, y: number, lngLat: maplibregl.LngLat, point: map
   entries.push({ icon: ICON.plane, label: 'Jump to nearest aircraft', detail: '…', action: () => jumpToPlane(lng, lat) });
   entries.push(
     'sep',
-    { icon: ICON.centre, label: 'Centre map here', action: () => map.easeTo({ center: lngLat, duration: 600 }) },
+    { icon: ICON.centre, label: 'Center map here', action: () => map.easeTo({ center: lngLat, duration: 600 }) },
     { icon: ICON.zoom, label: 'Zoom in here', action: () => map.easeTo({ center: lngLat, zoom: Math.min(map.getMaxZoom(), map.getZoom() + 2), duration: 700 }) },
     {
       icon: ICON.forecast,
-      label: 'NWS point forecast',
-      external: true,
-      action: () => window.open(`https://forecast.weather.gov/MapClick.php?lat=${lat.toFixed(4)}&lon=${lng.toFixed(4)}`, '_blank', 'noopener'),
+      label: 'NWS forecast',
+      action: () => showForecast(lat, lngLat.wrap().lng),
     },
+    { icon: ICON.sounding, label: 'Sounding', action: () => showSounding(lat, lngLat.wrap().lng) },
+    ...discussions.at(point).slice(0, 2).map((d) => ({ icon: ICON.text, label: `Read ${d.name}`, action: () => showDiscussion(d) })),
     'sep',
     {
       icon: ICON.copy,
@@ -2099,6 +2516,8 @@ function openMapMenu(x: number, y: number, lngLat: maplibregl.LngLat, point: map
       action: () => copyText(`${lat.toFixed(5)}, ${lng.toFixed(5)}`, 'Coordinates copied'),
     },
     { icon: ICON.link, label: 'Copy link to this view', action: () => copyText(location.href, 'Link copied') },
+    'sep',
+    { header: fmtCoord(lng, lat), lines },
   );
   const menu = showMenu(x, y, entries);
   traffic.flights
@@ -2146,7 +2565,9 @@ map.on('contextmenu', (e) => {
 {
   const el = map.getCanvasContainer();
   let press: { x: number; y: number; timer: number } | null = null;
-  let touchAt = 0;
+  let touchAt = -Infinity;
+  /** a long press opened the menu, not a mouse (whose first click must count) */
+  const byTouch = () => menuAt > touchAt && menuAt - touchAt < 2000;
   const cancel = () => {
     if (press) clearTimeout(press.timer);
     press = null;
@@ -2184,13 +2605,13 @@ map.on('contextmenu', (e) => {
   // the menu opens under the finger: lifting it must not tap the item now there
   el.addEventListener('touchend', (e) => {
     cancel();
-    if (menuAt > touchAt && e.cancelable) e.preventDefault();
+    if (byTouch() && e.cancelable) e.preventDefault();
   });
   document.addEventListener(
     'click',
     (e) => {
       // (a fresh touch moves touchAt past menuAt, so real taps on the menu go through)
-      if (menuAt > touchAt && performance.now() - menuAt < 1200 && (e.target as HTMLElement).closest?.('.ctx-menu')) {
+      if (byTouch() && performance.now() - menuAt < 1200 && (e.target as HTMLElement).closest?.('.ctx-menu')) {
         e.stopPropagation();
         e.preventDefault();
       }
@@ -2208,21 +2629,37 @@ let hrrrInit = 0;
 const nowcastWorker = new Worker(new URL('./nowcast/nowcast.worker.ts', import.meta.url), { type: 'module' });
 let nowcastBusy = false;
 
+/** the nowcast moves one radar's scans along; without a radar there's only HRRR */
+const modelNow = () => (state.mode === 'site' && state.site ? state.model : 'hrrr');
+function renderModel() {
+  const m = modelNow();
+  for (const b of $('model-seg').querySelectorAll<HTMLButtonElement>('button')) {
+    b.classList.toggle('active', b.dataset.v === m);
+    if (b.dataset.v !== 'nowcast') continue;
+    b.disabled = !(state.mode === 'site' && state.site);
+    b.querySelector('.port-meta')!.textContent = b.disabled ? 'needs a single site' : '0–2 h · in browser';
+  }
+  $('fc-nowcast').classList.toggle('hidden', m !== 'nowcast');
+  $('fc-hrrr').classList.toggle('hidden', m !== 'hrrr');
+}
 $('model-seg').addEventListener('click', (e) => {
   const b = (e.target as HTMLElement).closest('button');
   if (!b) return;
   state.model = b.dataset.v as 'nowcast' | 'hrrr';
-  for (const x of $('model-seg').querySelectorAll('button')) x.classList.toggle('active', x === b);
-  $('fc-nowcast').classList.toggle('hidden', state.model !== 'nowcast');
-  $('fc-hrrr').classList.toggle('hidden', state.model !== 'hrrr');
+  renderModel();
 });
+renderModel();
 const ncLead = $<HTMLInputElement>('nc-lead');
 ncLead.addEventListener('input', () => ($('nc-lead-out').textContent = `${ncLead.value} min`));
 const hrrrHours = $<HTMLInputElement>('hrrr-hours');
 hrrrHours.addEventListener('input', () => ($('hrrr-hours-out').textContent = `${hrrrHours.value} h`));
 $<HTMLInputElement>('nc-vectors').addEventListener('change', () => drawVectors());
 
-$('fc-run').addEventListener('click', () => (state.model === 'nowcast' ? runNowcast(false) : runHrrr()));
+$('fc-run').addEventListener('click', () => {
+  if (state.none) toast('Choose a product first');
+  else if (modelNow() === 'nowcast') void runNowcast(false);
+  else void runHrrr();
+});
 $('fc-clear').addEventListener('click', () => {
   clearForecast();
   showIndex(Math.min(state.index, state.obs.length - 1));
@@ -2248,6 +2685,8 @@ function clearForecast() {
   for (const f of state.forecast) if (f.kind === 'nowcast') radar.drop(f.key);
   state.forecast = [];
   state.forecastKind = null;
+  clearTimeout(hrrrTimer);
+  setProgress(null);
   hrrrFrames.clear();
   lastVectors = null;
   drawVectors();
@@ -2310,14 +2749,17 @@ async function runNowcast(silent: boolean) {
     writeHash();
     await loadTimeline();
   }
-  const okObs = state.obs.filter((f) => f.status === 'ok');
-  if (okObs.length < 3) {
-    // wait for frames to finish decoding
-    await new Promise((r) => setTimeout(r, 800));
-  }
+  // the newest scans may still be coming in
+  const gen = state.generation;
+  if (!silent && state.obs.slice(-4).some((f) => f.status === 'pending')) setForecastState('Loading scans', true);
+  await waitFor(() => gen !== state.generation || state.obs.slice(-4).every((f) => f.status !== 'pending'), 15000);
+  if (nowcastBusy || gen !== state.generation) return;
   const usable = state.obs.filter((f) => f.status === 'ok' && products.get(f.key)?.kind === 'radial').slice(-4);
   if (usable.length < 2) {
-    if (!silent) toast('Need at least two recent scans — try again in a moment');
+    if (!silent) {
+      toast('A nowcast needs at least two scans: try a longer time window');
+      setForecastState(state.forecastKind ? 'On' : 'Off', !!state.forecastKind);
+    }
     return;
   }
   const prods = usable.map((f) => products.get(f.key)!) as Extract<L3Product, { kind: 'radial' }>[];
@@ -2326,6 +2768,7 @@ async function runNowcast(silent: boolean) {
   const incDbz = last.thr[1] / 10;
   if (last.code !== 153 && last.code !== 94 && last.code !== 32) {
     toast('Nowcast needs a digital reflectivity product (N0B, N0Q or DHR)');
+    setForecastState('Off', false);
     return;
   }
   nowcastBusy = true;
@@ -2413,6 +2856,22 @@ async function runNowcast(silent: boolean) {
   } else showIndex(state.index);
 }
 
+/** how much of the forecast has come in */
+let hrrrTimer = 0;
+function trackHrrr() {
+  clearTimeout(hrrrTimer);
+  if (state.forecastKind !== 'hrrr') return setProgress(null);
+  const total = hrrrFrames.getFrames().length, n = hrrrFrames.loadedCount;
+  if (n >= total) {
+    setProgress(null);
+    setForecastState(`+${hrrrHours.value} h`, true);
+    return;
+  }
+  setProgress(n / total);
+  setForecastState(`Loading ${n}/${total}`, true);
+  hrrrTimer = window.setTimeout(trackHrrr, 300);
+}
+
 async function runHrrr() {
   if (state.archiveEnd) {
     toast('HRRR shows the latest model run — switch to LIVE first');
@@ -2436,6 +2895,7 @@ async function runHrrr() {
     }
     hrrrFrames.setFrames(frames);
     hrrrFrames.setOpacity(state.opacity);
+    if (!frames.length) throw new Error('the latest run is out of date');
     state.forecast = frames.map((fr, i) => ({ time: fr.time, kind: 'hrrr' as const, key: fr.key, status: 'ok' as const, rasterIndex: i }));
     state.forecastKind = 'hrrr';
     setForecastState(`+${hrrrHours.value} h`, true);
@@ -2446,7 +2906,10 @@ async function runHrrr() {
       <div class="kv"><span>Resolution</span><b>3 km</b></div>
       ${ageH > 3 ? `<div class="warn" style="margin-top:6px">Latest run is ${ageH.toFixed(1)} h old.</div>` : ''}`;
     renderTimeline();
+    pause();
     showIndex(state.obs.length);
+    hrrrFrames.preloadAll();
+    trackHrrr();
     play();
   } catch (e) {
     setForecastState('Error', false);
@@ -2473,6 +2936,7 @@ function syncControls() {
     op.value = String(state.opacity);
     op.dispatchEvent(new Event('input'));
   }
+  applyDbz();
   exagInput.value = String(state.exag);
   $('t3d-exag-out').textContent = `${state.exag}×`;
   for (const x of $('t3d-z').querySelectorAll<HTMLElement>('button')) x.classList.toggle('active', x.dataset.v === state.radarZ);
@@ -2641,15 +3105,6 @@ function updateChipControls() {
   if (state.none) pause();
 }
 
-$('btn-share').addEventListener('click', async () => {
-  try {
-    await navigator.clipboard.writeText(location.href);
-    toast('Link copied to clipboard');
-  } catch {
-    toast(location.href);
-  }
-});
-
 function geolocate(): Promise<GeolocationPosition> {
   return new Promise((resolve, reject) => {
     if (!navigator.geolocation) return reject(new Error('Geolocation unavailable'));
@@ -2699,23 +3154,92 @@ $('tool-clean').addEventListener('click', toggleClean);
 // Left rail: one flyout pane at a time; clicking the active icon collapses it.
 // all panels start collapsed; the rail opens them
 let openPane: string | null = null;
-function setPane(name: string | null) {
+const feed = initFeed($('pane-feed'), $('feed-dot'), () => map.getCenter().wrap());
+const railHl = document.createElement('span');
+railHl.className = 'rail-hl';
+$('rail').prepend(railHl);
+/** the white behind the open panel's button, which slides to it (from nowhere, it just appears there) */
+function slideRail(jump = !railHl.classList.contains('on')) {
+  const b = $('rail').querySelector<HTMLElement>('[data-pane].active');
+  if (b) {
+    if (jump) railHl.style.transition = 'none';
+    railHl.style.translate = `${b.offsetLeft}px ${b.offsetTop}px`;
+    railHl.style.width = `${b.offsetWidth}px`;
+    railHl.style.height = `${b.offsetHeight}px`;
+    if (jump) {
+      void railHl.offsetWidth;
+      railHl.style.transition = '';
+    }
+  }
+  railHl.classList.toggle('on', !!b);
+}
+new ResizeObserver(() => slideRail(true)).observe($('rail'));
+
+function setPane(name: string | null, swap = 0) {
   const prev = openPane;
   openPane = name;
   // the panels inside slide in, one after another, when a pane opens or changes
   if (name && name !== prev) {
     const pane = document.getElementById(`pane-${name}`);
-    if (pane) requestAnimationFrame(() => replay(pane, 'enter', 900));
+    if (pane && swap) {
+      pane.style.setProperty('--dy', `${swap * 14}px`);
+      pane.classList.remove('enter');
+      replay(pane, 'swap', 250);
+    } else if (pane) replay(pane, 'enter', 600);
   }
   for (const b of $('rail').querySelectorAll<HTMLElement>('[data-pane]')) b.classList.toggle('active', b.dataset.pane === name);
-  for (const pane of $('flyout').querySelectorAll<HTMLElement>('.pane')) pane.classList.toggle('hidden', pane.id !== `pane-${name}`);
+  for (const pane of $('flyout').querySelectorAll<HTMLElement>('.pane')) {
+    // (closing, it stays to fade away, cutting short its way in)
+    if (name || !prev) pane.classList.toggle('hidden', pane.id !== `pane-${name}`);
+    else pane.classList.remove('enter', 'swap');
+  }
   $('flyout').classList.toggle('closed', !name);
+  slideRail();
+  feed.shown(name === 'feed');
 }
-$('rail').addEventListener('click', (e) => {
-  const b = (e.target as HTMLElement).closest<HTMLElement>('[data-pane]');
-  if (b) setPane(openPane === b.dataset.pane ? null : b.dataset.pane!);
-});
+{
+  const tabs = [...$('rail').querySelectorAll<HTMLElement>('[data-pane]')];
+  let timer = 0;
+  /** when hovering last changed the panel */
+  let hovered = -Infinity;
+  const press = (e: Event) => {
+    clearTimeout(timer);
+    const name = (e.target as HTMLElement).closest<HTMLElement>('[data-pane]')?.dataset.pane;
+    if (!name) return;
+    // (a press already on its way when hovering opened the panel means "this one", not "close it")
+    if (openPane === name && performance.now() - hovered < 220) return;
+    setPane(openPane === name ? null : name);
+  };
+  // the mouse acts as it goes down; touch and the keyboard on their click
+  $('rail').addEventListener('pointerdown', (e) => {
+    if (e.pointerType === 'mouse' && e.button === 0) press(e);
+  });
+  $('rail').addEventListener('click', (e) => {
+    if ((e as PointerEvent).pointerType !== 'mouse' || !e.detail) press(e);
+  });
+  // with a panel open, moving along the rail opens the others, as in the menu strip
+  let x = 0, y = 0;
+  $('rail').addEventListener('pointermove', (e) => {
+    const dx = e.clientX - x, dy = Math.abs(e.clientY - y);
+    x = e.clientX;
+    y = e.clientY;
+    const to = tabs.findIndex((t) => t.contains(e.target as Node));
+    if (e.pointerType !== 'mouse' || e.buttons || !openPane || to < 0 || tabs[to].dataset.pane === openPane) return clearTimeout(timer);
+    const go = () => {
+      if (!openPane) return;
+      const from = tabs.findIndex((t) => t.dataset.pane === openPane);
+      hovered = performance.now();
+      setPane(tabs[to].dataset.pane!, Math.sign(to - from));
+    };
+    // heading right, it may only be cutting across to the panel: wait and see
+    clearTimeout(timer);
+    if (dx > dy * 0.5) timer = window.setTimeout(go, 90);
+    else go();
+  });
+  $('rail').addEventListener('pointerleave', () => clearTimeout(timer));
+}
 setPane(openPane);
+const streams = initStreams($('streams'));
 
 for (const st of document.querySelectorAll<HTMLElement>('.stepper')) {
   const input = $<HTMLInputElement>(st.dataset.for!);
@@ -2728,6 +3252,8 @@ for (const st of document.querySelectorAll<HTMLElement>('.stepper')) {
   });
 }
 
+/** the tilts in the 3D volume last shown */
+let volTilts: { vcp: number; tilts: number[] } | null = null;
 function updateLiveChip() {
   $('dock-label').textContent = state.none
     ? 'No product'
@@ -2737,24 +3263,32 @@ function updateLiveChip() {
   $('timeline').classList.toggle('archive', state.archiveEnd !== null);
 }
 
+const scanCard = new ScanCard($('scan-card'), radar);
 function updateStats() {
-  const f = allFrames()[state.index];
-  const p = f ? products.get(f.key) : undefined;
-  const ok = state.obs.filter((o) => o.status === 'ok').length;
-  const left: string[] = [];
-  if (f) {
-    left.push(`T: ${new Date(f.time).toISOString().slice(11, 19)}Z`);
-    left.push(`F: ${state.index + 1} / ${allFrames().length}`);
-    left.push(`N: ${ok} (${state.obs.length})`);
-    if (p) {
-      left.push(`VCP: ${p.vcp}`);
-      if (p.kind === 'radial' && p.elevAngle > 0) left.push(`EL: ${p.elevAngle.toFixed(1)}°`);
-    } else left.push(`SRC: ${f.kind === 'hrrr' ? 'HRRR' : f.kind === 'nowcast' ? 'NOWCAST' : 'NWS'}`);
-  }
-  setText($('stats-left'), left.join('\n'));
-
+  const marks = allFrames();
+  const f = marks[state.index];
+  // (a nowcast is made from the latest scan)
+  const p = f ? products.get(f.kind === 'nowcast' ? (state.obs.at(-1)?.key ?? '') : f.key) : undefined;
+  const live = state.archiveEnd === null ? state.obs.at(-1) : undefined;
+  // (the middle one of the last few gaps: a missed scan doesn't stretch it)
+  const gaps = state.obs.slice(-8).map((o, i, a) => (i ? o.time - a[i - 1].time : 0)).slice(1).sort((x, y) => x - y);
+  scanCard.paused = exporting;
+  scanCard.fps = document.documentElement.classList.contains('gfx-perf') ? 10 : 30;
+  scanCard.update({
+    time: f && !state.none ? f.time : null,
+    marks,
+    index: state.index,
+    site: state.mode === 'site' && f?.kind !== 'hrrr',
+    source: f?.kind === 'hrrr' ? 'HRRR' : f?.kind === 'nowcast' ? 'Nowcast' : 'NWS',
+    ahead: f?.kind === 'nowcast' && live ? Math.round((f.time - live.time) / 60000) : null,
+    vcp: p?.vcp ?? 0,
+    mode: p?.opMode ?? 0,
+    elev: p?.kind === 'radial' ? p.elevAngle : 0,
+    tilts: volumeLayer.visible && volTilts && volTilts.vcp === p?.vcp ? volTilts.tilts : null,
+    latest: live?.time ?? null,
+    every: gaps[gaps.length >> 1] ?? 0,
+  });
 }
-map.on('moveend', updateStats);
 
 // ---------------------------------------------------------------------------
 // 3D terrain
@@ -2785,17 +3319,24 @@ function apply3D(animate: boolean) {
     if (!map.getSource('dem-shade')) map.addSource('dem-shade', demSource());
     if (!map.getLayer('hillshade')) {
       const firstLine = map.getStyle().layers.find((l) => l.type === 'line' || l.type === 'symbol' || l.id === 'labels')?.id;
-      const light = state.basemap === 'light';
+      const [amount, shadow, highlight, accent] = (
+        {
+          satellite: [0.45, '#000000', '#4a4a50', '#0c0c0e'],
+          gray: [0.4, '#2b2d30', '#888c91', '#44474b'],
+          dark: [0.45, '#000000', '#4a4a50', '#0c0c0e'],
+          light: [0.3, '#8a8f99', '#ffffff', '#b0b4bc'],
+        } as const
+      )[state.basemap];
       map.addLayer(
         {
           id: 'hillshade',
           type: 'hillshade',
           source: 'dem-shade',
           paint: {
-            'hillshade-exaggeration': light ? 0.3 : 0.45,
-            'hillshade-shadow-color': light ? '#8a8f99' : '#000000',
-            'hillshade-highlight-color': light ? '#ffffff' : '#4a4a50',
-            'hillshade-accent-color': light ? '#b0b4bc' : '#0c0c0e',
+            'hillshade-exaggeration': amount,
+            'hillshade-shadow-color': shadow,
+            'hillshade-highlight-color': highlight,
+            'hillshade-accent-color': accent,
           },
         },
         firstLine,
@@ -2987,6 +3528,7 @@ const vol = {
   /** 2D state to restore when the volume is switched off */
   saved: null as null | { terrain3d: boolean },
 };
+vol.th.mix = state.cloudBase;
 
 function setVolStatus(text: string) {
   $('vol-status').textContent = text;
@@ -3007,6 +3549,8 @@ const player = new VolumePlayer(volumeLayer, level2, prepClient, {
   },
   status: setVolStatus,
   shown(v) {
+    volTilts = v;
+    updateStats();
     $('vol-meta').textContent = `VCP ${v.vcp} · ${v.tilts[0].toFixed(1)}–${v.tilts[v.tilts.length - 1].toFixed(1)}°`;
     updateSection();
   },
@@ -3015,10 +3559,12 @@ if (import.meta.env.DEV) Object.assign(window, { __player: player });
 
 function volStyle(): VolumeStyle {
   const f = FIELDS[vol.field];
-  const th = f.mix ? FIELDS.ref.th.def : vol.th[vol.field];
+  // the reflectivity range narrows what the volume shows, whatever its own threshold is
+  const [lo, hi] = limits(state.dbz);
+  const th = f.mix ? FIELDS.ref.th.def : vol.field === 'ref' ? Math.max(vol.th.ref, lo) : vol.th[vol.field];
   return {
-    lut: volumeLut(f, th),
-    maskLut: f.maskDbz !== null ? maskLut(f.maskDbz) : null,
+    lut: volumeLut(f, th, vol.field === 'ref' ? hi : undefined),
+    maskLut: f.maskDbz !== null ? maskLut(Math.max(f.maskDbz, lo)) : null,
     density: vol.density,
     iso: shellLevels(f, th),
     baseKm: vol.th.mix,
@@ -3044,7 +3590,7 @@ function updateKmPerPx() {
 map.on('zoomend', updateKmPerPx);
 
 async function refreshVolumeList(force = false) {
-  if (!state.site) return;
+  if (!state.site || exporting) return;
   const end = state.archiveEnd ?? Date.now();
   const key = `${state.site.id}|${state.archiveEnd}|${state.hours}`;
   // live: poll often so new scans morph in soon after they land
@@ -3066,7 +3612,7 @@ async function refreshVolumeList(force = false) {
 }
 
 function scheduleVolume() {
-  if (!vol.on) return;
+  if (!vol.on || exporting) return;
   if (state.mode !== 'site' || !state.site) {
     setVolStatus('Pick a radar');
     return;
@@ -3121,10 +3667,17 @@ function setVolumeOn(on: boolean, reveal = true) {
   }
   updateSweep();
   updateLiveChip();
+  updateStats();
   map.triggerRepaint();
   writeHash();
 }
 
+function showVolTh() {
+  const f = FIELDS[vol.field];
+  const text = (f.thFmt ?? f.fmt)(vol.th[vol.field]);
+  $('vol-th-out').textContent = $('vol-base-out').textContent = text;
+  $('vol-th').setAttribute('aria-valuetext', text);
+}
 function setVolField(field: string, write = true) {
   vol.field = field;
   const f = FIELDS[field];
@@ -3139,7 +3692,9 @@ function setVolField(field: string, write = true) {
   input.step = String(f.th.step);
   input.value = String(vol.th[field]);
   $('vol-th-label').textContent = f.th.label;
-  $('vol-th-out').textContent = (f.thFmt ?? f.fmt)(vol.th[field]);
+  showVolTh();
+  st.classList.toggle('hidden', !!f.mix);
+  $('vol-th-slide').classList.toggle('hidden', !f.mix);
   // the mix has its own look: surface/cloud styles don't apply
   $('vol-mode-row').classList.toggle('hidden', !!f.mix);
   $('vol-shadows-row').classList.toggle('hidden', !f.mix);
@@ -3157,9 +3712,11 @@ $('vol-field').addEventListener('click', (e) => {
 let baseTimer = 0;
 $<HTMLInputElement>('vol-th').addEventListener('input', (e) => {
   vol.th[vol.field] = +(e.target as HTMLInputElement).value;
-  $('vol-th-out').textContent = (FIELDS[vol.field].thFmt ?? FIELDS[vol.field].fmt)(vol.th[vol.field]);
+  showVolTh();
   player.style(volStyle());
   if (FIELDS[vol.field].mix) {
+    state.cloudBase = vol.th.mix;
+    saveSettings();
     // the cloud base changes the lighting too: rebuild once the control settles
     clearTimeout(baseTimer);
     baseTimer = window.setTimeout(() => player.setBase(vol.th.mix), 450);
@@ -3179,7 +3736,8 @@ $('vol-quality').addEventListener('click', (e) => {
   const b = (e.target as HTMLElement).closest<HTMLElement>('button');
   if (!b) return;
   for (const x of $('vol-quality').querySelectorAll('button')) x.classList.toggle('active', x === b);
-  volumeLayer.quality = +b.dataset.v!;
+  volQuality = +b.dataset.v!;
+  volumeLayer.quality = volQuality || volGfx.quality;
   volumeLayer.invalidate();
 });
 $<HTMLInputElement>('vol-smooth').addEventListener('change', (e) => {
@@ -3259,8 +3817,9 @@ function addHandle(which: 'a' | 'b', at: [number, number]) {
   xs.markers.push(m);
 }
 
-map.on('click', (e) => {
+function sectionClick(e: maplibregl.MapMouseEvent) {
   if (!xs.drawing) return;
+  e.preventDefault();
   const p: [number, number] = [e.lngLat.lng, e.lngLat.lat];
   if (!xs.a) {
     xs.a = p;
@@ -3275,7 +3834,7 @@ map.on('click', (e) => {
   volumeLayer.setClip([xs.a, xs.b]);
   $('xsec').classList.remove('hidden');
   updateSection();
-});
+}
 // rubber band while drawing: each setData is a round trip through the map's worker,
 // so send at most one per frame
 let xsRaf = 0;
@@ -3300,7 +3859,7 @@ function updateSection() {
   const f = FIELDS[vol.field];
   const top = Math.min(20, Math.max(8, Math.ceil(echoTopKm(cur) + 1)));
   xs.result = computeSection(cur, f, xs.a, xs.b, 640, 200, top);
-  xs.geom = drawSection($<HTMLCanvasElement>('xsec-canvas'), xs.result, f);
+  xs.geom = drawSection($<HTMLCanvasElement>('xsec-canvas'), xs.result, f, limits(state.dbz));
   $('xsec-title').textContent = `${f.label} cross-section`;
   $('xsec-meta').textContent = `${xs.result.lengthKm.toFixed(0)} km · ${new Date(cur.time).toISOString().slice(11, 16)}Z`;
   $('xsec-read').textContent = '';
@@ -3350,7 +3909,7 @@ const startLightning = () => lightning.start(() => {
     ? [site.lon - dLon, site.lat - 2.4, site.lon + dLon, site.lat + 2.4]
     : [-130, 20, -60, 55];
   return {
-    on: state.toggles.lightning,
+    on: state.toggles.lightning && !exporting,
     live: isLiveView(),
     playing: state.playing,
     T: f?.kind === 'obs' ? f.time : volTargetTime(),
@@ -3393,6 +3952,7 @@ function radarInView(): boolean {
   }
 }
 setInterval(() => {
+  if (exporting) return;
   const f = allFrames()[state.index];
   const t = isLiveView() || !f ? Math.floor(Date.now() / LIVE_SUN_STEP) * LIVE_SUN_STEP : f.kind === 'obs' ? f.time : volTargetTime();
   if (t !== night.time) map.triggerRepaint();
@@ -3407,6 +3967,10 @@ setInterval(() => {
     }
   }
   clouds.stormClouds = vol.on && vol.field === 'mix' && volumeLayer.visible;
+  // (its waves' shape, for the storms' reflections)
+  const mirror = volGfx.bounce && clouds.stormClouds;
+  if (mirror !== ocean.mirror) ocean.mirror = mirror;
+  player.setDetail(volGfx.bounce);
   const radarOn = radarInView();
   if (radarOn !== clouds.radar) {
     clouds.radar = radarOn;
@@ -3418,3 +3982,451 @@ setInterval(() => {
   updateAtmosphereSun();
   updateBuildings();
 }, 250);
+
+// ---------------------------------------------------------------------------
+// The timeline as a video or GIF (src/export, src/ui/renderDialog.ts): what the renderer
+// asks of the app. While it runs the map shows only the scene, at full quality, and moves
+// only when told to.
+
+let putBack: (() => void) | null = null;
+const warningHistory = new WarningHistory(map);
+const ZONED_FMT = new Intl.DateTimeFormat([], { hour: 'numeric', minute: '2-digit', timeZoneName: 'short' });
+const LONG_DATE_FMT = new Intl.DateTimeFormat([], { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' });
+
+/** the legend strip's contents (renderLegendInner) as data, for the exports to draw */
+let nwsLegend: { layer: string; image: ImageBitmap | null } | null = null;
+function stampLegend(): StampLegend | null {
+  const f = allFrames()[state.index];
+  if (state.none || !f) return null;
+  const [lo, hi] = limits(state.dbz);
+  const strip = (ticks: number[], pos: (v: number) => number, units: string, cut: boolean): Pick<StampLegend, 'ticks' | 'units' | 'cuts'> => {
+    const at = (v: number) => Math.max(0, Math.min(1, pos(v)));
+    return { ticks: ticks.map((t) => [pos(t), String(t)]), units, cuts: cut ? [...(Number.isFinite(lo) ? [[0, at(lo)] as [number, number]] : []), ...(Number.isFinite(hi) ? [[at(hi), 1] as [number, number]] : [])] : [] };
+  };
+  const nws = f.kind === 'hrrr' ? 'conus_bref_qcd' : state.mode === 'mosaic' && f.kind !== 'nowcast' && !state.archiveEnd ? MOSAICS.find((x) => x.id === state.mosaic)!.layer : null;
+  if (nws === 'conus_pcpn_typ') return { kinds: PTYPES, ticks: [], units: '', cuts: [] };
+  if (nws) {
+    if (nwsLegend?.layer !== nws) {
+      const l: typeof nwsLegend = (nwsLegend = { layer: nws, image: null });
+      void fetch(mosaicLegendUrl(nws))
+        .then((r) => r.blob())
+        .then(createImageBitmap)
+        .then((i) => (l.image = i))
+        .catch(() => {});
+    }
+    const image = nwsLegend.image;
+    if (!image) return null;
+    const picture = { image, rows: Math.floor(image.height / 3.4) };
+    return /_neet_/.test(nws)
+      ? { picture, ...strip([10, 20, 30, 40, 50, 60, 70], (v) => Math.min(v, 60) / 70 + Math.max(0, v - 60) / 140, 'kft', false) }
+      : { picture, ...strip([-20, -10, 0, 10, 20, 30, 40, 50, 60, 70], (v) => (v * 5 + 126) / 500, 'dBZ', true) };
+  }
+  const key = state.mode === 'mosaic' ? 'reflectivity' : PRODUCT_BY_ID.get(state.product)?.scale;
+  const scale = key ? SCALES[key] : undefined;
+  if (!scale) return null;
+  if (scale.categories) return { kinds: scale.categories, ticks: [], units: '', cuts: [] };
+  const n = scale.stops.length - 1;
+  return { stops: scale.stops.map(([, c], i) => [i / n, c]), ...strip(scale.ticks, (v) => legendPos(scale, v), scale.units, key === 'reflectivity') };
+}
+
+const renderHost: RenderHost = {
+  map,
+  volume: volumeLayer,
+  player,
+  volumeOn: () => vol.on,
+  frames: () =>
+    (vol.on ? state.obs : allFrames())
+      .map((f, index) => ({ index, time: f.time, ready: f.status === 'ok' && (!vol.on || vol.list.length > 0), bad: f.status === 'err' }))
+      .filter((f) => !f.bad),
+  begin(labels) {
+    putBack?.();
+    pause();
+    closeMenu();
+    exporting = scanCard.paused = true;
+    const index = state.index;
+    // every overlay of ours is a GeoJSON layer; the names and borders are the basemap's
+    const hidden: string[] = [];
+    for (const l of map.getStyle().layers) {
+      const ours = 'source' in l && typeof l.source === 'string' && l.source !== WARNING_SOURCE && map.getSource(l.source)?.type === 'geojson';
+      const marks = l.type === 'symbol' || (l.type === 'line' && /boundary|admin/i.test(l.id));
+      if ((ours || (marks && !labels)) && map.getLayoutProperty(l.id, 'visibility') !== 'none') hidden.push(l.id);
+    }
+    for (const id of hidden) map.setLayoutProperty(id, 'visibility', 'none');
+    traffic.hidden = true;
+    volumeLayer.setLightning([], null);
+    const clip = xs.a && xs.b ? ([xs.a, xs.b] as [[number, number], [number, number]]) : null;
+    volumeLayer.setClip(null);
+    updateSweep();
+    // full resolution, whatever the frame rate
+    ocean.adaptive = false;
+    volumeLayer.budget = 0;
+    ocean.scale = ocean.maxScale = ocean.stillScale = 1;
+    buildings.maxScale = buildings.minScale = 1;
+    clouds.scale = 1;
+    clouds.steps = 72;
+    clouds.lite = false;
+    putBack = () => {
+      putBack = null;
+      for (const id of hidden) if (map.getLayer(id)) map.setLayoutProperty(id, 'visibility', 'visible');
+      traffic.hidden = false;
+      ocean.adaptive = true;
+      ocean.clock = null;
+      volumeLayer.setClip(clip);
+      exporting = false;
+      applyGfx();
+      showIndex(index);
+      map.triggerRepaint();
+    };
+  },
+  end: () => putBack?.(),
+  show(index, time, clock) {
+    showIndex(index);
+    ocean.time = night.time = buildings.time = time;
+    ocean.clock = clock;
+    warningHistory.show(time);
+    clouds.update(time, false);
+    applySky(false);
+    updateAtmosphereSun();
+  },
+  loaded() {
+    if (!mosaicFrames.ready || !hrrrFrames.ready || !radar.ready || !buildings.ready) return false;
+    if (warningHistory.on && !map.isSourceLoaded(WARNING_SOURCE)) return false;
+    for (const [id, src] of Object.entries(map.getStyle().sources))
+      if (/^(raster|vector)/.test(src.type) && !/^(mosaic|hrrr)-/.test(id) && !sourceLoaded(id)) return false;
+    return true;
+  },
+  stamp(time, want) {
+    const f = allFrames()[state.index];
+    const site = state.mode === 'site' ? state.site : null;
+    const m = MOSAICS.find((x) => x.id === state.mosaic);
+    const what = f?.kind === 'hrrr' ? 'Forecast reflectivity' : vol.on ? `3D ${FIELDS[vol.field].label}` : site ? (PRODUCT_BY_ID.get(state.product)?.name ?? '') : state.archiveEnd ? 'Composite reflectivity' : (m?.name ?? '');
+    return {
+      time: want.time ? { clock: ZONED_FMT.format(time), date: `${LONG_DATE_FMT.format(time)} · ${new Date(time).toISOString().slice(11, 16)}Z`, tag: f?.kind === 'nowcast' ? 'Nowcast' : f?.kind === 'hrrr' ? 'HRRR forecast' : undefined } : undefined,
+      place: want.place ? { name: site ? `${site.name}` : 'United States', what: site ? `${site.id} · ${what}` : what } : undefined,
+      legend: want.legend ? stampLegend() : null,
+      warnings: warningHistory.kinds(),
+    };
+  },
+  async warnings(on) {
+    if (!on) return warningHistory.remove();
+    const f = allFrames();
+    await warningHistory.load(f[0].time, f[f.length - 1].time, 'nws-alerts-fill-0');
+    warningHistory.show(f[state.index]?.time ?? f[0].time);
+  },
+  density: () => vol.density,
+  mirror: (on) => void (ocean.mirror = on || (volGfx.bounce && vol.on && vol.field === 'mix')),
+  water: volumeLayer.water,
+  baseKm: () => vol.th.mix,
+};
+
+function renderVideo() {
+  if (state.none || allFrames().length < 2) return toast('Pick a product with a few frames on the timeline first');
+  const cloudsOn = vol.on && vol.field === 'mix';
+  // ray tracing: the clouds product, on a graphics card that's up to it
+  const gl = map.getCanvas().getContext('webgl2')!;
+  const memory = (navigator as { deviceMemory?: number }).deviceMemory ?? 8;
+  const card = gpu.replace(/^ANGLE \([^,]*, |( Direct3D.*| \(0x.*|, Unspecified.*|, OpenGL.*)$/g, '').replace(/^ANGLE Metal Renderer: /, '');
+  const rayTracing = !cloudsOn ? null : isHighEnd(gpu) && memory >= 8 && canTrace(gl) ? '' : `Needs a high-end graphics card (this one: ${card || 'unknown'})`;
+  const f = allFrames()[state.index] ?? allFrames()[0];
+  const what = state.mode === 'site' && state.site ? `${state.site.id} ${vol.on ? FIELDS[vol.field].label.toLowerCase() : state.product}` : 'National radar';
+  openRenderDialog(renderHost, {
+    name: `WXER ${what} ${new Date(f.time).toISOString().slice(0, 16).replace('T', ' ').replace(':', '')}Z`,
+    clouds: cloudsOn,
+    volume: vol.on,
+    time: f.time,
+    rayTracing,
+  });
+}
+$('btn-render').addEventListener('click', () => {
+  openOpts(false);
+  renderVideo();
+});
+
+// ---------------------------------------------------------------------------
+// The menu strip in the desktop app's title bar (src/ui/menuBar.ts): everything the app
+// does, by name. The items work the panels' own controls, so both always agree.
+
+const press = (id: string) => $(id).click();
+/** the choices of a segmented control or list of buttons on a panel */
+const segItems = (id: string, names?: Record<string, string>): BarEntry[] =>
+  [...$(id).querySelectorAll<HTMLButtonElement>('button[data-v]')].map((b) => ({
+    label: names?.[b.dataset.v!] ?? b.textContent!.trim(),
+    on: b.classList.contains('active'),
+    disabled: b.disabled,
+    action: () => b.click(),
+  }));
+const checkItem = (id: string, label: string, extra: { disabled?: boolean; key?: string } = {}): BarEntry => ({ label, on: $<HTMLInputElement>(id).checked, action: () => press(id), ...extra });
+const selectItems = (id: string): BarEntry[] => {
+  const s = $<HTMLSelectElement>(id);
+  return [...s.options].map((o) => ({
+    label: o.text,
+    on: o.value === s.value,
+    action: () => {
+      s.value = o.value;
+      s.dispatchEvent(new Event('change'));
+    },
+  }));
+};
+/** values of one of the panels' sliders */
+const rangeItems = (id: string, values: number[], fmt: (v: number) => string): BarEntry[] => {
+  const el = $<HTMLInputElement>(id);
+  return values.map((v) => ({
+    label: fmt(v),
+    on: Math.abs(+el.value - v) < 1e-6,
+    action: () => {
+      el.value = String(v);
+      el.dispatchEvent(new Event('input'));
+      el.dispatchEvent(new Event('change'));
+    },
+  }));
+};
+const layerItem = (key: keyof typeof state.toggles, label: string): BarEntry => ({
+  label,
+  on: state.toggles[key],
+  action: () => document.querySelector<HTMLElement>(`#layer-tools [data-k="${key}"], #toggles [data-k="${key}"]`)?.click(),
+});
+const paneItem = (name: string, label: string): BarEntry => ({ label, on: openPane === name, action: () => setPane(openPane === name ? null : name) });
+const here = () => map.getCenter().wrap();
+const seq = (a: number, b: number, step: number) => Array.from({ length: Math.round((b - a) / step) + 1 }, (_, i) => +(a + i * step).toFixed(2));
+
+/** the products to pick from, as the products panel lists them */
+function productItems(): BarEntry[] {
+  if (state.mode === 'mosaic')
+    return MOSAICS.map((m) => ({
+      label: m.name,
+      on: !state.none && state.mosaic === m.id,
+      key: mosaicKey(m.id) && `⇧${mosaicKey(m.id)}`,
+      disabled: !!state.archiveEnd && m.id !== 'bref',
+      action: () => document.querySelector<HTMLElement>(`#mosaic-products [data-m="${m.id}"]`)?.click(),
+    }));
+  if (!state.site) return [{ label: 'Pick a radar first', disabled: true }];
+  const avail = (id: string) => !state.available.size || state.available.has(id);
+  return GROUP_ORDER.map((g) => {
+    const list = FAMILIES.filter((f) => f.group === g).flatMap((f) => f.ids.filter((i) => avail(i.id)).map((i) => ({ f, i })));
+    return {
+      label: g,
+      disabled: !list.length,
+      sub: () =>
+        list.map(({ f, i }) => ({
+          label: `${f.name}${i.tilt ? ` · ${i.tilt}` : ''}`,
+          on: !state.none && state.product === i.id,
+          key: i.id === f.ids[0].id && keyFor(f.ids) ? `⇧${keyFor(f.ids)}` : undefined,
+          action: () => selectProduct(i.id),
+        })),
+    };
+  });
+}
+
+setMenus([
+  {
+    label: 'File',
+    items: () => [
+      { label: 'Render Timeline…', disabled: state.none || allFrames().length < 2, action: renderVideo },
+      'sep',
+      { label: 'Copy Link to This View', action: () => copyText(location.href, 'Link copied') },
+      { label: 'Copy Coordinates', action: () => copyText(`${here().lat.toFixed(5)}, ${here().lng.toFixed(5)}`, 'Coordinates copied') },
+      'sep',
+      { label: isMac ? 'Close Window' : 'Exit', action: windowActions?.close },
+    ],
+  },
+  {
+    label: 'View',
+    items: () => [
+      { label: 'Zoom In', action: () => map.zoomIn() },
+      { label: 'Zoom Out', action: () => map.zoomOut() },
+      { label: 'Fit View', action: () => press('tool-fit') },
+      'sep',
+      { label: '3D Terrain', key: '3', on: state.terrain3d, action: () => set3D(!state.terrain3d) },
+      { label: 'Terrain Exaggeration', disabled: !state.terrain3d, sub: () => rangeItems('t3d-exag', seq(1, 4, 0.5), (v) => `${v}×`) },
+      { label: 'Radar Height', disabled: !state.terrain3d, sub: () => segItems('t3d-z', { beam: 'True Beam Height', ground: 'On the Ground' }) },
+      'sep',
+      { label: 'Basemap', sub: () => segItems('basemap-seg') },
+      { label: 'Graphics', sub: () => segItems('gfx-seg', { balanced: 'Balanced', perf: 'Performance' }) },
+      'sep',
+      {
+        label: 'Panels',
+        sub: () => [
+          paneItem('products', 'Products'),
+          paneItem('layers', 'Layers & Warnings'),
+          paneItem('forecast', 'Forecast Models'),
+          paneItem('volume', '3D Volume'),
+          paneItem('feed', 'NWS Posts'),
+          paneItem('help', 'Shortcuts'),
+        ],
+      },
+      { label: 'Hide Panels', key: 'H', on: document.body.classList.contains('clean'), action: toggleClean },
+      { label: 'Value Under the Cursor', key: 'I', on: probeOn, action: () => setProbe(!probeOn) },
+      'sep',
+      { label: 'Minimize', action: windowActions?.minimize },
+      { label: 'Full Screen', key: isMac ? '⌃⌘F' : 'F11', action: windowActions?.fullscreen },
+    ],
+  },
+  {
+    label: 'Radar',
+    items: () => [
+      { label: 'National Mosaic', on: !state.none && state.mode === 'mosaic', action: () => setMode('mosaic') },
+      { label: 'Single Site', on: !state.none && state.mode === 'site', action: () => setMode('site') },
+      'sep',
+      { label: 'Find a Radar…', key: '/', action: () => searchInput.focus() },
+      { label: 'Nearest Radar to Me', action: () => press('btn-nearest') },
+      {
+        label: 'Nearest Radar to Map Center',
+        action: () => selectSite(nearestSite(here().lng, here().lat), true),
+      },
+      'sep',
+      { label: 'Product', sub: productItems },
+      { label: 'Previous Tilt or Product', key: '[', disabled: state.none, action: () => stepProduct(-1) },
+      { label: 'Next Tilt or Product', key: ']', disabled: state.none, action: () => stepProduct(1) },
+      { label: 'Tilt', disabled: state.none || state.mode !== 'site' || !state.site, sub: () => TILT_CHARS.map((c, i) => ({ label: `Tilt ${i + 1}`, key: `⇧${i + 1}`, on: currentTilt() === c && !!PRODUCT_BY_ID.get(state.product)?.tilt, action: () => tiltKey(i) })) },
+      { label: 'No Product', on: state.none, action: clearProducts },
+      'sep',
+      { label: 'Opacity', sub: () => rangeItems('opacity', [0.2, 0.4, 0.6, 0.8, 0.9, 1], (v) => `${Math.round(v * 100)}%`) },
+      {
+        label: 'Hide Reflectivity Below',
+        sub: () => [DBZ_MIN, 5, 10, 15, 20, 30, 40, 50].map((v) => ({ label: v === DBZ_MIN ? 'Show All' : `${v} dBZ`, on: state.dbz[0] === v, action: () => setDbz([v, Math.max(v + 1, state.dbz[1])]) })),
+      },
+      {
+        label: 'Hide Reflectivity Above',
+        sub: () => [DBZ_MAX, 60, 50, 40, 30, 20].map((v) => ({ label: v === DBZ_MAX ? 'Show All' : `${v} dBZ`, on: state.dbz[1] === v, action: () => setDbz([Math.min(v - 1, state.dbz[0]), v]) })),
+      },
+    ],
+  },
+  {
+    label: 'Layers',
+    items: () => [
+      layerItem('alerts', 'NWS Warnings'),
+      layerItem('discussions', 'Mesoscale Discussions'),
+      layerItem('outlook', 'SPC Outlooks'),
+      {
+        label: 'Outlook Shown',
+        sub: () => {
+          const o = state.outlook, shown = state.toggles.outlook;
+          return [
+            ...(['severe', 'fire'] as OutlookSeries[]).map((s) => ({ label: SERIES_LABEL[s], on: shown && o.series === s, action: () => setOutlook({ series: s }) })),
+            'sep',
+            ...daysFor(o.series).map((d) => ({ label: `Day ${d} · ${weekday(d)} ${monthDay(d)}`, on: shown && o.day === d, action: () => setOutlook({ day: d }) })),
+            'sep',
+            ...kindsFor(o.series, o.day).map((k) => ({ label: KIND_LABEL[k], on: shown && o.kind === k, action: () => setOutlook({ kind: k }) })),
+          ];
+        },
+      },
+      'sep',
+      layerItem('lightning', 'Lightning'),
+      layerItem('flights', 'Live Flights'),
+      layerItem('trains', 'Amtrak Trains'),
+      layerItem('sites', 'Radar Sites'),
+      'sep',
+      layerItem('clouds', 'Satellite Clouds'),
+      layerItem('ocean', 'Ocean Waves'),
+      layerItem('buildings', '3D Buildings'),
+      layerItem('daynight', 'Day & Night'),
+      'sep',
+      ...(['sweep', 'underlay', 'rings'] as const).map((k) => ({ ...(layerItem(k, { sweep: 'Live Radar Sweep', underlay: 'National Mosaic Underlay', rings: 'Range Rings' }[k]) as object), disabled: state.mode !== 'site' }) as BarEntry),
+    ],
+  },
+  {
+    label: 'Volume',
+    items: () => {
+      const f = FIELDS[vol.field];
+      return [
+        { label: '3D Volume', key: 'V', on: vol.on, action: () => setVolumeOn(!vol.on, false) },
+        'sep',
+        ...Object.entries({ ref: 'Reflectivity', vel: 'Velocity', zdr: 'Differential Reflectivity', cc: 'Correlation Coefficient', mix: 'Clouds' }).map(([k, label]) => ({
+          label,
+          on: vol.field === k,
+          action: () => {
+            setVolField(k);
+            if (!vol.on) setVolumeOn(true, false);
+          },
+        })),
+        'sep',
+        {
+          label: f.mix ? 'Cloud Base' : 'Threshold',
+          // (about a dozen of the slider's stops)
+          sub: () => rangeItems('vol-th', seq(f.th.min, f.th.max, f.th.step * Math.max(1, Math.ceil((f.th.max - f.th.min) / f.th.step / 12))), (v) => (f.thFmt ?? f.fmt)(v)),
+        },
+        { label: 'Density', sub: () => rangeItems('vol-density', [0.25, 0.5, 0.75, 1, 1.5, 2, 3], (v) => `${v}×`) },
+        { label: 'Vertical Scale', sub: () => rangeItems('vol-exag', seq(1, 8, 1), (v) => `${v}×`) },
+        { label: 'Style', disabled: !!f.mix, sub: () => segItems('vol-mode') },
+        { label: 'Quality', sub: () => segItems('vol-quality') },
+        'sep',
+        checkItem('vol-smooth', 'Smooth Motion'),
+        checkItem('vol-shadows', 'Cloud Shadows', { disabled: !f.mix }),
+        checkItem('vol-floor', '2D Scan Underneath'),
+        'sep',
+        { label: 'Draw Cross-Section', key: 'X', action: startSectionDraw },
+        { label: 'Close Cross-Section', disabled: !xs.a, action: closeSection },
+      ];
+    },
+  },
+  {
+    label: 'Timeline',
+    items: () => {
+      const none = state.none || !allFrames().length;
+      const step = (i: () => number) => () => {
+        pause();
+        showIndex(i());
+      };
+      return [
+        { label: state.playing ? 'Pause' : 'Play', key: 'Space', disabled: none, action: () => (state.playing ? pause() : play()) },
+        { label: 'Previous Frame', key: '←', disabled: none, action: step(() => state.index - 1) },
+        { label: 'Next Frame', key: '→', disabled: none, action: step(() => state.index + 1) },
+        { label: 'First Frame', key: 'Home', disabled: none, action: step(() => 0) },
+        { label: 'Latest Frame', key: 'End', disabled: none, action: step(() => state.obs.length - 1) },
+        'sep',
+        { label: 'History', sub: () => selectItems('tl-range') },
+        { label: 'Speed', sub: () => selectItems('tl-speed') },
+        'sep',
+        { label: 'Live', on: state.archiveEnd === null, action: () => press('btn-live') },
+        {
+          label: 'Browse the Archive…',
+          disabled: state.none,
+          action: () => {
+            openOpts(true);
+            archiveInput.focus();
+            try {
+              archiveInput.showPicker();
+            } catch {
+              /* (focused is enough: it can be typed in) */
+            }
+          },
+        },
+        'sep',
+        { label: 'Render as Video or GIF…', disabled: none, action: renderVideo },
+      ];
+    },
+  },
+  {
+    label: 'Weather',
+    items: () => [
+      { label: 'NWS Forecast for Map Center', action: () => showForecast(here().lat, here().lng) },
+      { label: 'Sounding for Map Center', action: () => showSounding(here().lat, here().lng) },
+      {
+        label: 'Read a Mesoscale Discussion',
+        disabled: !discussions.active.length,
+        sub: () => discussions.active.map((d) => ({ label: d.name, action: () => showDiscussion(d) })),
+      },
+      paneItem('feed', 'NWS Posts'),
+      'sep',
+      {
+        label: 'Forecast Model',
+        sub: () => [
+          ...(['nowcast', 'hrrr'] as const).map((m) => ({ label: m === 'nowcast' ? 'Nowcast (0–2 h)' : 'HRRR (0–18 h)', on: modelNow() === m, disabled: m === 'nowcast' && !(state.mode === 'site' && state.site), action: () => document.querySelector<HTMLElement>(`#model-seg [data-v="${m}"]`)?.click() })),
+          'sep',
+          { label: 'Nowcast Lead Time', sub: () => rangeItems('nc-lead', seq(15, 120, 15), (v) => `${v} min`) },
+          { label: 'HRRR Horizon', sub: () => rangeItems('hrrr-hours', [1, 2, 3, 6, 9, 12, 15, 18], (v) => `${v} h`) },
+          checkItem('nc-trend', 'Growth and Decay'),
+          checkItem('nc-vectors', 'Motion Vectors'),
+        ],
+      },
+      { label: `Run ${modelNow() === 'nowcast' ? 'Nowcast' : 'HRRR'}`, disabled: state.none, action: () => press('fc-run') },
+      { label: 'Clear Forecast', disabled: !state.forecastKind, action: () => press('fc-clear') },
+      'sep',
+      { label: 'Jump to Nearest Train', action: () => jumpToTrain(here().lng, here().lat) },
+      { label: 'Jump to Nearest Aircraft', action: () => jumpToPlane(here().lng, here().lat) },
+      'sep',
+      ...(streams.now().length ? streams.now().map((s) => ({ label: s.name, on: s.on, action: s.toggle })) : [{ label: 'No Streamers Are Live', disabled: true }]),
+    ],
+  },
+  { label: 'Help', items: () => [{ label: 'Keyboard Shortcuts', action: () => setPane('help') }] },
+]);

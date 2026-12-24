@@ -41,7 +41,7 @@ export function computeSection(vol: Volume, field: FieldDef, a: [number, number]
   return { lengthKm: len, topKm, cols, rows, codes };
 }
 
-export function drawSection(canvas: HTMLCanvasElement, sec: SectionResult, field: FieldDef) {
+export function drawSection(canvas: HTMLCanvasElement, sec: SectionResult, field: FieldDef, dbz?: [number, number]) {
   const dpr = window.devicePixelRatio || 1;
   const W = canvas.clientWidth;
   const H = canvas.clientHeight;
@@ -55,7 +55,7 @@ export function drawSection(canvas: HTMLCanvasElement, sec: SectionResult, field
   const pw = W - padL - 8;
   const ph = H - padB - 6;
 
-  const lut = displayLut(field);
+  const lut = displayLut(field, dbz);
   const img = new ImageData(sec.cols, sec.rows);
   for (let k = 0; k < sec.codes.length; k++) {
     const c = sec.codes[k];

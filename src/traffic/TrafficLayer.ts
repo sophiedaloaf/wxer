@@ -219,6 +219,8 @@ const mpmAt = (lat: number) => 1 / (EARTH * Math.cos((lat * Math.PI) / 180));
 
 export class TrafficLayer implements CustomLayerInterface {
   readonly id = 'traffic';
+  /** off while a video is made (src/export) */
+  hidden = false;
   readonly type = 'custom' as const;
   readonly renderingMode = '3d' as const;
   readonly flights = new FlightFeed();
@@ -637,7 +639,7 @@ export class TrafficLayer implements CustomLayerInterface {
   render(gl: WebGLRenderingContext | WebGL2RenderingContext, args: CustomRenderMethodInput) {
     const g = gl as WebGL2RenderingContext;
     const map = this.map;
-    if (!map || !this.prog || (!this.flightsOn && !this.trainsOn)) return;
+    if (!map || !this.prog || this.hidden || (!this.flightsOn && !this.trainsOn)) return;
     this.updateMarkers();
     // following: the time the camera was placed for, so the target sits still on screen
     const now = this.followed && this.frameT ? this.frameT : Date.now();

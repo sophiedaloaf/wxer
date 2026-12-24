@@ -597,6 +597,16 @@ export class BuildingLayer implements CustomLayerInterface {
   /** tiles kept in memory, and drawn at most */
   maxTiles = 64;
 
+  /** the buildings' own picture as last drawn, see-through where there are none */
+  get cover(): WebGLTexture | undefined {
+    return this.visible && (this.map?.getZoom() ?? 0) >= 13.4 ? (this.tCol ?? undefined) : undefined;
+  }
+
+  /** nothing still on its way */
+  get ready(): boolean {
+    return !this.visible || !this.pending.size;
+  }
+
   private map: MlMap | null = null;
   private gl: WebGL2RenderingContext | null = null;
   private prog: WebGLProgram | null = null;

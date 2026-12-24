@@ -39,7 +39,7 @@ export const FIELDS: Record<string, FieldDef> = {
     th: { min: 0, max: 60, step: 5, def: 30, label: 'Show ≥' },
     shells: (th) => ({ sign: 1, lo: th - 12, hi: 72, core: Math.max(th + 15, 45) }),
     fmt: (v) => `${v.toFixed(0)} dBZ`,
-    alpha: (v, th) => ramp(v, th, th + 3) * (0.008 + 0.95 * ramp(v, th, 64) ** 2.2),
+    alpha: (v, th) => ramp(v, th, th + 3) * (0.008 + 0.95 * ramp(v, th, Math.max(64, th + 6)) ** 2.2),
     maskDbz: null,
   },
   vel: {
@@ -93,14 +93,14 @@ FIELDS.mix = {
  * 256×2 RGBA transfer LUT. Row 0: palette colour (always filled for valid
  * codes) with alpha = opacity per km. Row 1: red = intensity.
  */
-export function volumeLut(f: FieldDef, th: number): Uint8Array {
+export function volumeLut(f: FieldDef, th: number, max = Infinity): Uint8Array {
   const out = new Uint8Array(2048);
   for (let c = 2; c < 256; c++) {
     const v = f.value(c);
     const [r, g, b, a] = colorAt(f.scale, v);
-    const alpha = a ? f.alpha(v, th) : 0;
+    const alpha = a && v <= max ? f.alpha(v, th) : 0;
     out.set([r, g, b, Math.round(Math.min(1, alpha) * 255)], c * 4);
-    out[1024 + c * 4] = Math.round(intensity(f, v, th) * 255);
+    out[1024 + c * 4] = Math.round(intensity(f, Math.min(v, max), th) * 255);
   }
   return out;
 }
@@ -129,9 +129,12 @@ export function maskLut(dbz: number): Uint8Array {
 }
 
 /** Plain display LUT (as on a PPI) for cross-sections. */
-export function displayLut(f: FieldDef): Uint8Array {
+export function displayLut(f: FieldDef, dbz: [number, number] = [-Infinity, Infinity]): Uint8Array {
   const out = new Uint8Array(1024);
-  for (let c = 2; c < 256; c++) out.set(colorAt(f.scale, f.value(c)), c * 4);
+  for (let c = 2; c < 256; c++) {
+    const v = f.value(c);
+    if (f.moment !== 'REF' || (v >= dbz[0] && v <= dbz[1])) out.set(colorAt(f.scale, v), c * 4);
+  }
   if (f.scale.rangeFoldColor) {
     const h = parseInt(f.scale.rangeFoldColor.slice(1), 16);
     out.set([(h >> 16) & 255, (h >> 8) & 255, h & 255, 255], 4);

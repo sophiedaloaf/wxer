@@ -13,7 +13,7 @@
 // the main thread mid-animation). The hidden frames switch off for the move and load
 // for the view where it stops.
 
-import type { Map as MlMap } from 'maplibre-gl';
+import type { Map as MlMap, RasterTileSource } from 'maplibre-gl';
 
 export interface RasterFrame {
   time: number;
@@ -39,6 +39,11 @@ export class RasterFrames {
   private pumpTimer = 0;
   /** the camera is moving: only the shown frame is switched on */
   private moving = false;
+  /** turns a frame's tile address into the one to load (the dBZ range) */
+  private address: (tiles: string) => string = (t) => t;
+  /** the address each live frame was given */
+  private given = new Map<string, string>();
+  private readdressing = false;
 
   constructor(map: MlMap, prefix: string, beforeId: () => string | undefined, opts: { window?: number; tileSize?: number; maxzoom?: number; resampling?: 'nearest' | 'linear' } = {}) {
     this.map = map;
@@ -88,8 +93,10 @@ export class RasterFrames {
   private ensure(f: RasterFrame) {
     const id = this.id(f.key);
     if (this.live.has(f.key)) return;
+    const url = this.address(f.tiles);
+    this.given.set(f.key, url);
     if (!this.map.getSource(id)) {
-      this.map.addSource(id, { type: 'raster', tiles: [f.tiles], tileSize: this.tileSize, maxzoom: this.maxzoom });
+      this.map.addSource(id, { type: 'raster', tiles: [url], tileSize: this.tileSize, maxzoom: this.maxzoom });
     }
     this.map.addLayer(
       {
@@ -133,6 +140,34 @@ export class RasterFrames {
     const cur = this.frames[index].key;
     for (const k of this.live) this.map.setPaintProperty(this.id(k), 'raster-opacity', k === cur ? this.opacity : 0);
     if (this.moving) this.applyVisibility();
+  }
+
+  /** the frame on screen, and how its tiles are cut */
+  get shown(): { tiles: string; tileSize: number; maxzoom: number } | null {
+    const f = this.visible && this.opacity > 0 ? this.frames[this.current] : undefined;
+    return f ? { tiles: f.tiles, tileSize: this.tileSize, maxzoom: this.maxzoom } : null;
+  }
+
+  /** Get a frame ready to be shown next; true once it has its tiles. */
+  prime(index: number): boolean {
+    const f = this.frames[index];
+    if (!f || !this.visible) return true;
+    if (!this.live.has(f.key)) {
+      if (this.ready) this.ensure(f);
+      return false;
+    }
+    return this.loaded(f);
+  }
+
+  /** how many frames are in */
+  get loadedCount(): number {
+    return this.frames.filter((f) => this.live.has(f.key) && this.loaded(f)).length;
+  }
+
+  /** the frame on screen has all its tiles */
+  get ready(): boolean {
+    const f = this.visible ? this.frames[this.current] : undefined;
+    return !f || this.loaded(f);
   }
 
   private loaded(f: RasterFrame): boolean {
@@ -185,6 +220,35 @@ export class RasterFrames {
     }
     this.pumpTimer = window.setTimeout(this.pump, 200);
   };
+
+  /** Change how tiles are loaded (the frames already in switch over, the shown one first). */
+  setAddress(fn: (tiles: string) => string): void {
+    this.address = fn;
+    void this.readdress();
+  }
+
+  /**
+   * One frame at a time, each waited for: a slider sends dozens of changes a second, and
+   * reloading for every one put the last behind a queue of outdated ones. This way each
+   * reload uses the latest address there is.
+   */
+  private async readdress() {
+    if (this.readdressing) return;
+    this.readdressing = true;
+    for (;;) {
+      const old = (f: RasterFrame | undefined) => !!f && this.live.has(f.key) && this.given.get(f.key) !== this.address(f.tiles);
+      const shown = this.frames[this.current];
+      const f = old(shown) ? shown : this.frames.find(old);
+      if (!f) break;
+      const url = this.address(f.tiles);
+      this.given.set(f.key, url);
+      (this.map.getSource(this.id(f.key)) as RasterTileSource | undefined)?.setTiles([url]);
+      const t0 = performance.now();
+      do await new Promise((r) => setTimeout(r, 30));
+      while (this.live.has(f.key) && !this.loaded(f) && performance.now() - t0 < 1500);
+    }
+    this.readdressing = false;
+  }
 
   setOpacity(o: number): void {
     this.opacity = o;
