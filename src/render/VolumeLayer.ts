@@ -686,8 +686,8 @@ void main() {
     vec3 hang = vec3(0.0);
     if (low) {
       hang = under(p, u_time, px, u_fine, true);
-      s.r *= cleared(p);
     }
+    if (u_nStorm > 0 && p.z < u_base + 0.2) s.r *= cleared(p);
     float ext = s.r;
 #if DETAIL > 0
     if (max(ext, hang.x) < 0.004) { if (!low) t += dt; continue; }  // (strides through clear air)
@@ -1226,7 +1226,7 @@ export class VolumeLayer implements CustomLayerInterface {
   private fixed: Partial<Record<'lut' | 'maskLut' | 'warp' | 'noise' | 'billow' | 'zeroMot' | 'noShadow', WebGLTexture>> = {};
   private floatLinear = false;
 
-  private slots: Slot[] = [];
+  slots: Slot[] = [];
   private w = 0;
   private style?: VolumeStyle;
   private styleDirty = true;

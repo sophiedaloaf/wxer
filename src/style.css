@@ -2485,6 +2485,9 @@ body.clean #btn-help {
   height: 23px;
   background: url('/mapbox-logo.svg') no-repeat;
 }
+.no-key {
+  opacity: 0.45;
+}
 .mapbox-logo[hidden] {
   display: none;
 }
@@ -2780,6 +2783,27 @@ body.clean .tabs {
 }
 .vol-storms button:hover {
   background: rgba(255, 255, 255, 0.18);
+}
+.vol-storms button:disabled {
+  padding-left: 0;
+  background: none;
+  opacity: 0.62;
+  cursor: default;
+}
+.storm-chip {
+  margin-top: 6px;
+  padding: 5px 12px;
+  border: 0;
+  border-radius: 99px;
+  background: rgba(120, 34, 34, 0.82);
+  color: #ffd9d4;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  pointer-events: auto;
+}
+.storm-chip:hover {
+  background: rgba(150, 42, 42, 0.92);
 }
 .vol-storms button.torn {
   background: rgba(255, 86, 86, 0.24);

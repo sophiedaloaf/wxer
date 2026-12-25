@@ -1,4 +1,5 @@
 import { defineConfig, type Connect, type Plugin } from 'vite';
+import { execFileSync } from 'node:child_process';
 import { liveStreams } from './electron/streams.js';
 
 // Live flights: adsb.fi's open data API doesn't send CORS headers, so the browser can't
@@ -23,7 +24,18 @@ const streams = (): Plugin => {
   return { name: 'wxer-streams', configureServer: use, configurePreviewServer: use };
 };
 
+// Which version this is (Help shows it): the last commit, and a + if there's more on top of it
+const git = (...args: string[]) => {
+  try {
+    return execFileSync('git', args, { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim();
+  } catch {
+    return '';
+  }
+};
+const version = `${git('log', '-1', '--format=%h, %cs') || 'unknown'}${git('status', '--porcelain', '-uno') ? ' +' : ''}`;
+
 export default defineConfig({
+  define: { __VERSION__: JSON.stringify(version) },
   plugins: [streams()],
   worker: { format: 'es' },
   optimizeDeps: { exclude: ['maplibre-gl'] },

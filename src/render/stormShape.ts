@@ -121,7 +121,11 @@ float bands(vec3 at, float stretch) {
 // how much of the rain and of the radar's own lump of debris is left around a tornado
 float cleared(vec3 p) {
   float k = 1.0;
-  for (int i = 0; i < u_nStorm; i++) k *= 1.0 - 0.92 * u_stormB[i].z * (1.0 - smoothstep(1.7, LOW_R, length(p.xy - u_storm[i].xy)));
+  for (int i = 0; i < u_nStorm; i++) {
+    float r = length(p.xy - u_storm[i].xy);
+    // (and most of the rain for some way round: many are wrapped in so much that nobody would see them)
+    k *= (1.0 - 0.92 * u_stormB[i].z * (1.0 - smoothstep(1.7, LOW_R, r))) * (1.0 - 0.88 * u_stormB[i].z * (1.0 - smoothstep(6.0, 13.0, r)));
+  }
   return mix(k, 1.0, smoothstep(u_base - 0.2, u_base + 0.2, p.z));
 }
 // noise that repeats every 'size' km, no finer than a pixel can show
@@ -274,7 +278,7 @@ vec3 under(vec3 p, float time, float foot, int fine, bool lit) {
   }
   od *= LOW_SIGMA;
   // (it's in the storm's own shade: only what light comes in under the edge, already soft)
-  best.z = 0.035 + 0.085 * exp(-od * 0.8) + 0.06 * exp(-od * 0.14);
+  best.z = 0.06 + 0.15 * exp(-od * 0.8) + 0.11 * exp(-od * 0.14);
   // (darker up under the cloud, and a big one is darker altogether)
   // (pale dust out in the open catches a little more)
   best.z *= (1.0 + 0.55 * dust) * mix(0.45, 1.0, smoothstep(-0.05, 0.6, h)) * bySize(u_stormSize[i], vec4(1.0, 1.0, 0.85, 0.55));

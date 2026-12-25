@@ -533,7 +533,8 @@ export class VolumePlayer {
     if (!v.moments.REF) return;
     const field = this.field;
     const need = field === 'vel' ? 'VEL' : field === 'zdr' ? 'ZDR' : field === 'cc' ? 'RHO' : field === 'mix' ? 'ZDR' : null;
-    if (e.compacted && need && !v.moments[need]) {
+    // (the clouds look for supercells in the winds, once)
+    if (e.compacted && ((need && !v.moments[need]) || (field === 'mix' && !e.cells && !v.moments.VEL))) {
       // freed earlier during playback: fetch again
       e.vol = undefined;
       e.loading = undefined;

@@ -80,6 +80,8 @@ interface TFrame {
 const SITES = (sitesJson as Site[]).filter((s) => !s.id.startsWith('T') || s.id === 'TJUA');
 const SITE_BY_ID = new Map(SITES.map((s) => [s.id, s]));
 
+/** the commit this was built from (vite.config.ts) */
+declare const __VERSION__: string;
 type Basemap = 'satellite' | 'photo' | 'gray' | 'dark' | 'light';
 /** Google's Photorealistic 3D Tiles (src/photo): the Photoreal basemap is only there with a key */
 const GOOGLE_KEY = String(import.meta.env.VITE_GOOGLE_MAPS_KEY ?? '').trim();
@@ -410,7 +412,8 @@ if (matchMedia('(max-width: 1180px), (pointer: coarse) and (max-height: 500px)')
     a?.removeAttribute('open');
   });
 }
-if (!GOOGLE_KEY) document.querySelector('#basemap-seg [data-v=photo]')?.remove();
+// (without a key it says what's missing, rather than not being there)
+if (!GOOGLE_KEY) document.querySelector('#basemap-seg [data-v=photo]')?.classList.add('no-key');
 for (const b of document.querySelectorAll<HTMLElement>('#basemap-seg button')) b.classList.toggle('active', b.dataset.v === picked);
 
 // (before anything on the map gets a click: while a cross-section is being drawn they're all its own)
@@ -1405,6 +1408,8 @@ function applyGfx() {
   plants.most = by(450000, 220000, 90000, 30000, 18000);
   if (photo) {
     photo.pixels = by(14, 20, 28, 42, 48);
+    photo.adapt = tier !== 'ultra' && tier !== 'high';
+    photo.rejudge();
     photo.budget = by(1100, 700, 450, 250, 250) * 2 ** 20;
   }
   plants.maxTiles = by(32, 24, 16, 8, 6);
@@ -1443,7 +1448,8 @@ applyGfx();
 $('basemap-seg').addEventListener('click', (e) => {
   const v = (e.target as HTMLElement).closest('button')?.dataset.v as Basemap | undefined;
   if (!v || v === picked) return;
-  if (v === 'photo') toPhotoreal();
+  if (v === 'photo' && !GOOGLE_KEY) toast('Photoreal needs a Google key: put VITE_GOOGLE_MAPS_KEY in .env.local, then build or start the app again');
+  else if (v === 'photo') toPhotoreal();
   else pickBasemap(v);
 });
 function pickBasemap(name: Basemap) {
@@ -1480,6 +1486,7 @@ const followZoom = () => {
   if (state.basemap === 'photo' ? z < PHOTO_ZOOM : z > PHOTO_ZOOM + 0.5) showBasemap(state.basemap === 'photo' ? 'satellite' : 'photo');
 };
 map.on('zoomend', followZoom);
+for (const e of ['mousedown', 'touchstart', 'wheel'] as const) map.on(e, () => void stormTrip++);
 
 async function setBasemap(name: Basemap) {
   const def = BASEMAPS[name];
@@ -3772,16 +3779,21 @@ function setVolStatus(text: string) {
 /** Clouds: what supercells the scan has, in a line that flies to each in turn. */
 let stormAt = -1;
 function showStorms() {
-  const cells = player?.storms?.cells ?? [];
+  const looked = player?.storms, cells = looked?.cells ?? [];
   const down = cells.filter((c) => c.torn === 1), seen = down.filter((c) => c.seen).length, torn = down.length;
   const fading = cells.filter((c) => c.torn > 0 && c.torn < 1).length, tight = cells.filter((c) => c.tight && !c.torn).length;
   const kinds = [...new Set(down.map((c) => shapeOf(c.size)))].join(', ');
   const n = (k: number, one: string) => (k ? `${k} ${one}${k > 1 ? 's' : ''}` : '');
   const text = [torn ? `${[n(seen, 'NWS-observed tornado').replace(/tornados$/, 'tornadoes'), n(torn - seen, 'tornado signature')].filter(Boolean).join(' · ')} (likely ${kinds})` : '', fading ? `${fading} weakening or lifted` : '', n(tight, 'tight couplet'), n(cells.length - torn - fading - tight, 'other supercell')].filter(Boolean).join(' · ').replace(/^(\d+) other /, '$1 ');
-  const b = $('vol-storm-go');
-  b.classList.toggle('hidden', !cells.length);
+  const b = $<HTMLButtonElement>('vol-storm-go');
+  b.classList.toggle('hidden', !looked);
+  b.disabled = !cells.length;
   b.classList.toggle('torn', torn + fading > 0);
-  if (b.textContent !== text) (b.textContent = text), (stormAt = -1);
+  const said = text || 'No supercells found in this scan';
+  if (b.textContent !== said) (b.textContent = said), (stormAt = -1);
+  const chip = $('storm-chip');
+  chip.classList.toggle('hidden', !(torn + fading));
+  chip.textContent = torn > 1 ? `${torn} tornadoes · view` : torn ? 'Tornado · view' : 'Weakening tornado · view';
 }
 
 const player: VolumePlayer = new VolumePlayer(volumeLayer, level2, prepClient, {
@@ -3962,19 +3974,64 @@ $('vol-field').addEventListener('click', (e) => {
   const b = (e.target as HTMLElement).closest<HTMLElement>('button');
   if (b) setVolField(b.dataset.v!);
 });
+/**
+ * The clearest way to look at a tornado (degrees from north): least rain between it and the
+ * camera, `far` km off, then least behind it, so it stands against the light.
+ */
+function clearView(c: { x: number; y: number }, far: number): number {
+  const src = volumeLayer.slots[0]?.src;
+  if (src?.kind !== 'cart') return 0;
+  const { rgba, n, nz, rKm, dz, antKm } = src;
+  const thick = (x: number, y: number, h: number) => {
+    const i = Math.floor(((x + rKm) / (2 * rKm)) * n), j = Math.floor(((y + rKm) / (2 * rKm)) * n), k = Math.min(nz - 1, Math.floor((antKm + h) / dz));
+    return i < 0 || j < 0 || i >= n || j >= n ? 0 : rgba[((k * n + j) * n + i) * 4] / 255;
+  };
+  let best = 0, least = Infinity;
+  for (let b = 0; b < 360; b += 10) {
+    const a = (b * Math.PI) / 180, sx = Math.sin(a), sy = Math.cos(a);
+    let near = 0, behind = 0;
+    for (const h of [0.3, 0.8]) {
+      for (let s = 2; s <= far; s += 0.5) near += thick(c.x - sx * s, c.y - sy * s, h);
+      for (let s = 3; s <= 28; s += 1) behind += thick(c.x + sx * s, c.y + sy * s, h);
+    }
+    const cost = near + behind * 0.3;
+    if (cost < least - 0.01) (least = cost), (best = b);
+  }
+  return best;
+}
+$('storm-chip').addEventListener('click', () => {
+  stormAt = -1; // (the worst comes first)
+  press('vol-storm-go');
+});
+let stormTrip = 0;
 $('vol-storm-go').addEventListener('click', () => {
   const s = player.storms, now = volumeLayer.storms;
   if (!s || !now.length) return;
   const c = now[(stormAt = (stormAt + 1) % now.length)]; // (the worst comes first)
   const o = maplibregl.MercatorCoordinate.fromLngLat([s.lon, s.lat]), k = o.meterInMercatorCoordinateUnits() * 1000;
-  const center = new maplibregl.MercatorCoordinate(o.x + c.x * k, o.y - c.y * k).toLngLat();
+  const placeOf = (q: { x: number; y: number }) => new maplibregl.MercatorCoordinate(o.x + q.x * k, o.y - q.y * k).toLngLat();
+  const center = placeOf(c);
   // a tornado: from under the cloud base; any other supercell: from above the cloud tops
-  const near = c.torn > 0.5, km = near ? 6.5 : 85;
+  const near = c.torn > 0.5, km = near ? 8 : 85;
   const pitch = near ? Math.max(72, Math.min(83, (Math.acos((vol.th.mix * volumeLayer.exaggeration * 0.5) / km) * 180) / Math.PI)) : 68;
   const px = map.getCanvas().clientHeight / 2 / Math.tan((map.getVerticalFieldOfView() * Math.PI) / 360);
   const zoom = Math.log2((px / km) * 40075 * Math.cos((center.lat * Math.PI) / 180) / 512);
-  // looking north: most storms rain on their far side from there
-  map.flyTo({ center, zoom, pitch, bearing: 0, duration: 2500 });
+  // (other supercells: looking north, most storms rain on their far side)
+  map.flyTo({ center, zoom, pitch, bearing: near ? clearView(c, km) : 0, duration: 2500 });
+  // It may still be gliding to where its scan has it (up to ten km): go along, until it's
+  // there or the map is moved by hand
+  const trip = ++stormTrip;
+  let at = { x: c.x, y: c.y }, left = 8;
+  const follow = () => {
+    if (trip !== stormTrip || !left-- || player.storms?.lat !== s.lat) return;
+    const q = [...volumeLayer.storms].sort((a, b) => Math.hypot(a.x - at.x, a.y - at.y) - Math.hypot(b.x - at.x, b.y - at.y))[0];
+    if (!q || Math.hypot(q.x - at.x, q.y - at.y) > 14) return;
+    const moved = Math.hypot(q.x - at.x, q.y - at.y) > 0.25;
+    at = { x: q.x, y: q.y };
+    if (moved) map.easeTo({ center: placeOf(q), ...(near ? { bearing: clearView(q, km) } : {}), duration: 900 });
+    setTimeout(follow, moved ? 950 : 500);
+  };
+  setTimeout(follow, 2550);
 });
 let baseTimer = 0;
 $<HTMLInputElement>('vol-th').addEventListener('input', (e) => {
@@ -4447,6 +4504,7 @@ $('btn-render').addEventListener('click', () => {
 // does, by name. The items work the panels' own controls, so both always agree.
 
 const press = (id: string) => $(id).click();
+$('help-version').textContent = `Version ${__VERSION__}`;
 /** the choices of a segmented control or list of buttons on a panel */
 const segItems = (id: string, names?: Record<string, string>): BarEntry[] =>
   [...$(id).querySelectorAll<HTMLButtonElement>('button[data-v]')].map((b) => ({

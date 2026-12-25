@@ -290,6 +290,8 @@ export class PhotoTiles {
   on = false;
   /** the error allowed on screen (pixels): less is sharper, and costs more */
   pixels = 20;
+  /** …more or less than that, as the machine keeps up while the view moves (the lighter presets) */
+  adapt = false;
   /** what they may take of the graphics card's memory */
   budget = 600 * MB;
   /** the credits of what's on screen, most seen first */
@@ -334,6 +336,13 @@ export class PhotoTiles {
   private shownKey = '';
   private waiting = 0;
   private coarse = 1;
+  /** `adapt`'s share of `pixels`, the least it may be, and the frame times it goes by */
+  private share = 1;
+  private floor = 0.6;
+  private floorAt = 0;
+  private times: number[] = [];
+  private last = 0;
+  private lastView = '';
   private base = 0;
   private baseAt: [number, number] | null = null;
   private baseKnown = false;
@@ -361,7 +370,7 @@ export class PhotoTiles {
     return this.on && this.shown.length > 0;
   }
   stats() {
-    return { shown: this.shown.length, held: this.held.size, mb: Math.round(this.bytes / MB), waiting: this.waiting, base: this.base, coarse: this.coarse, stopped: this.stopped, ...this.counts };
+    return { shown: this.shown.length, held: this.held.size, mb: Math.round(this.bytes / MB), waiting: this.waiting, base: this.base, coarse: this.coarse, ease: this.share, stopped: this.stopped, ...this.counts };
   }
 
   attach(g: WebGL2RenderingContext, repaint: () => void) {
@@ -450,6 +459,30 @@ export class PhotoTiles {
       this.repaint();
     }
   }
+  /** another preset: judged afresh */
+  rejudge() {
+    this.share = 1;
+    this.floor = 0.6;
+    this.times = [];
+  }
+  private judge(view: string) {
+    const now = performance.now(), dt = now - this.last, moving = view !== this.lastView;
+    this.last = now;
+    this.lastView = view;
+    if (!this.adapt) return;
+    // (a long gap is a map at rest; frames that brought new tiles say little of the next)
+    if (!moving || dt > 250 || this.inbox.length) return;
+    if (this.times.push(dt) < 45) return;
+    const mid = this.times.sort((x, y) => x - y)[22];
+    this.times = [];
+    if (now - this.floorAt > 60000) this.floor = 0.6;
+    if (mid > 32 && this.share < 1.5) {
+      this.floorAt = now;
+      // (what was too much isn't tried again for a minute, or it would swing to and fro)
+      this.floor = this.share = Math.min(1.5, this.share * 1.15);
+    } else if (mid < 20 && this.share > this.floor) this.share = Math.max(this.floor, this.share * 0.88);
+  }
+
   /** switched to again after it failed: another go */
   retry() {
     this.stopped = false;
@@ -612,7 +645,8 @@ export class PhotoTiles {
     // (in metres: w itself counts in pixels)
     const aw = Math.hypot(P[3], P[7], P[11]), ahead = [P[3], P[7], P[11], P[15]].map((v) => v / aw);
     const px = Math.hypot(P[1], P[5], P[9]) / Math.hypot(P[3], P[7], P[11]) * (h / 2);
-    const most = this.pixels * this.coarse;
+    this.judge(`${origin} ${flat[0]} ${flat[5]} ${flat[10]} ${flat[1]}`);
+    const most = this.pixels * this.coarse * (this.adapt ? this.share : 1);
 
     const c: V3 = [0, 0, 0], a: V3[] = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
     const turnTo = (x: number, y: number, z: number, o: V3) => {
