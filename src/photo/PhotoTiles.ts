@@ -1029,7 +1029,14 @@ export class PhotoTiles {
     g.activeTexture(g.TEXTURE2);
     g.bindTexture(g.TEXTURE_2D, this.radarOk ? this.radar : null);
     this.lights.bind(g, U, 3, v.origin, mpm, 5);
-    if (!this.water?.wear(g, U, 8, v.origin)) g.uniform1i(U('u_hasWater'), 0);
+    if (!this.water?.wear(g, U, 8, v.origin)) {
+      g.uniform1i(U('u_hasWater'), 0);
+      // (its places still count as read: whatever was left in them may be what's being drawn into)
+      for (let i = 8; i < 12; i++) {
+        g.activeTexture(g.TEXTURE0 + i);
+        g.bindTexture(g.TEXTURE_2D, null);
+      }
+    }
     this.each(g, U, v.flat, v.origin, mpm, true);
     this.lights.unbind(g, 3);
     g.activeTexture(g.TEXTURE2);

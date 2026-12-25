@@ -18,6 +18,14 @@ export interface Stamp {
   place?: { name: string; what: string };
   legend?: StampLegend | null;
   warnings?: { event: string; color: string }[];
+  /** whose map it is: always written, whatever else is */
+  credits?: Credits;
+}
+export interface Credits {
+  logo?: { image: HTMLImageElement; width: number; height: number };
+  text: string;
+  /** a line above them */
+  notice?: string;
 }
 
 export function drawStamp(c: CanvasRenderingContext2D, w: number, h: number, s: Stamp) {
@@ -45,6 +53,38 @@ export function drawStamp(c: CanvasRenderingContext2D, w: number, h: number, s: 
     const bar = Math.round(Math.max(13, 26 * u));
     floor = h - bar;
     legend(c, s.legend, w, floor, bar, font(17, 600));
+  }
+  if (s.credits) {
+    // at the bottom right, wrapped; where the picture isn't wide they get the full width, under the time
+    const wide = w > h * 1.3;
+    const maxW = wide ? w * 0.5 : w - 2 * pad;
+    const px = 18, lh = line(px) * 1.35;
+    c.font = font(px);
+    const lines: string[] = [];
+    for (const word of s.credits.text.replace(/\s+/g, ' ').replace(/© /g, '©\u00a0').split(' ').filter(Boolean)) {
+      const l = lines.length ? `${lines[lines.length - 1]} ${word}` : word;
+      if (lines.length && c.measureText(l).width <= maxW) lines[lines.length - 1] = l;
+      else lines.push(word);
+    }
+    c.textAlign = 'right';
+    let at = floor - pad * 0.6;
+    for (const l of lines.reverse()) {
+      text(l, w - pad, at, px, 500, 'rgba(255,255,255,.92)');
+      at -= lh;
+    }
+    const logo = s.credits.logo;
+    if (logo) {
+      const lhgt = Math.max(16, 30 * u), lw = (lhgt * logo.width) / logo.height;
+      at -= lhgt - lh * 0.4;
+      c.drawImage(logo.image, w - pad - lw, at, lw, lhgt);
+      at -= lh * 0.6;
+    }
+    if (s.credits.notice) {
+      text(s.credits.notice, w - pad, at, 21, 600);
+      at -= line(21) * 1.35;
+    }
+    c.textAlign = 'left';
+    if (!wide) floor = at + pad * 0.4;
   }
   let y = pad + line(34) * 0.8;
   if (s.place) {

@@ -51,13 +51,13 @@ export interface MomentPack {
 /** All radials of one record, packed into typed arrays for cheap transfer. */
 export interface RadialPack {
   n: number;
-  /** per radial: elevNum, elevAngle, azimuth, azSpacing (deg), epoch ms */
+  /** per radial: elevNum, elevAngle, azimuth, azSpacing (deg), epoch ms, highest speed it can tell (m/s, 0: unknown) */
   hdr: Float64Array;
   moments: Partial<Record<Moment, MomentPack>>;
   site?: { lat: number; lon: number; heightM: number; vcp: number };
 }
 
-export const HDR = 5;
+export const HDR = 6;
 
 /** Decompress and parse one record. */
 export function parseRecord(compressed: Uint8Array): RadialPack {
@@ -86,6 +86,7 @@ export function parseRecord(compressed: Uint8Array): RadialPack {
     const elev = d.getFloat32(b + 24);
     const nb = Math.min(10, d.getUint16(b + 30));
     let any = false;
+    let nyq = 0;
     for (let i = 0; i < nb; i++) {
       const bp = b + d.getUint32(b + 32 + i * 4);
       if (bp + 28 > next) continue;
@@ -100,6 +101,7 @@ export function parseRecord(compressed: Uint8Array): RadialPack {
         };
         continue;
       }
+      if (kind === 0x52 && name === 'RAD') nyq = d.getInt16(bp + 16) / 100;
       if (kind !== 0x44 || !(MOMENTS as readonly string[]).includes(name)) continue;
       const m = name as Moment;
       const gates = d.getUint16(bp + 8);
@@ -142,7 +144,7 @@ export function parseRecord(compressed: Uint8Array): RadialPack {
       any = true;
     }
     if (any) {
-      hdr.push(elevNum, elev, az, azSp, (date - 1) * 86400000 + ms);
+      hdr.push(elevNum, elev, az, azSp, (date - 1) * 86400000 + ms, nyq);
       n++;
     }
     p = next;
@@ -184,6 +186,8 @@ export interface VolumeMoment {
   width: number;
   /** [tilt][row][gate] */
   data: Uint8Array;
+  /** velocity: the highest speed each tilt can tell, m/s (faster wraps around; 0: unknown) */
+  nyq?: number[];
 }
 
 export interface Volume {
@@ -298,6 +302,7 @@ export function assembleVolume(site: string, packs: RadialPack[]): Volume {
       }
     });
     moments[m] = { width, data };
+    if (m === 'VEL') moments[m].nyq = pick.map((c) => (c ? median(c.radials.map(({ pack, i }) => pack.hdr[i * HDR + 5])) : 0));
   }
   const tiltTimes = tiltsCuts.map(({ cuts: cs }) => Math.min(...cs.map((c) => c.t0)));
   return {

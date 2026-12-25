@@ -219,7 +219,7 @@ Real cities as one photographed 3D surface, from Google's Photorealistic 3D Tile
   - **Traced:** what shines is kept beside the heights the rays run through, so streets and windows light the walls and trees round them and show in glass and water, on screen or off.
 - **Trains:** only the rails are ours there; the bed and the ties are in Google's photographs. Their height is the surface's, less what no train could climb: a line stays under the roads, roofs and stations over it, and up on bridges of its own.
 - **Clouds:** the satellite's clouds gain detail zooming in (not on Performance graphics), sharpen while the view is still, and leave the spot you're looking at clear.
-- **Google's terms:** no other map with it (our satellite picture, labels and buildings are off), its logo and the credits of the tiles in view always show, and no videos of it: exports switch to Satellite.
+- **Google's terms:** no other map with it (our satellite picture, labels and buildings are off), its logo and the credits of the tiles in view always show, and no videos of it bar promo clips (see *Rendering the timeline*).
 
 ## High-resolution satellite (optional)
 
@@ -325,9 +325,10 @@ The title bar carries a menu strip next to the name: File, View, Radar, Layers, 
 
 ## Rendering the timeline
 
-*Timeline → Render as Video or GIF…*, or the button in the player, saves the loop as a file from wherever the camera is. There's no interface, radar sweep or range rings in it. What can go in, each by its own switch: time and date, location and product, the color legend (`src/export/stamp.ts`), place names, and NWS warnings. Warnings come from Iowa State's archive with the times each one held (`src/layers/warningHistory.ts`), so they appear and expire in the video when they did, for old storms too. The map credits aren't in the picture, so credit the sources if you publish one.
+*Timeline → Render as Video or GIF…*, or the button in the player, saves the loop as a file from wherever the camera is. There's no interface, radar sweep or range rings in it. What can go in, each by its own switch: time and date, location and product, the color legend (`src/export/stamp.ts`), place names, and NWS warnings. Warnings come from Iowa State's archive with the times each one held (`src/layers/warningHistory.ts`), so they appear and expire in the video when they did, for old storms too. The map's credits and logo are always in the picture.
 
 - **Formats:** MP4 (H.264, H.265), WebM (VP9, AV1) and GIF. Only the encodings the computer has are offered. Frames go through the browser's own video encoder; the file writers and the GIF encoder are in `src/export/`.
+- **Promo clips:** with Photoreal on, the render is a promo clip, the only video [Google's terms](https://developers.google.com/maps/documentation/tile/policies) allow of its map: 30 seconds at most, marked "For promotional purposes only", with Google's logo and credits. It has to be about what the app can do, and can't be sold. Only the desktop app and localhost offer it; the website switches to Satellite.
 - **Every frame waits for its data** (`src/export/render.ts`), so a slow connection makes a render slower, not worse. The map goes back to how it was afterwards.
 - **Ray-traced clouds** (`src/render/CloudTracer.ts`): offered only for the Clouds product on a high-end graphics card. Each pixel follows many light paths through the storm, scattering as they go, in a cloud grid twice as fine across with extra billow detail. It is much slower than the usual clouds. Rays that meet water bounce off its waves (`WaterLayer.mirror` hands over their shape), so storms are mirrored in it; this needs *Water* on.
 - **GPU + CPU** (3D volumes): the processor prepares up to five radar scans side by side so the graphics card isn't kept waiting. *Light on CPU* sticks to two.
@@ -358,6 +359,12 @@ The cloud icon in the rail opens the volume view. It loads the full NEXRAD Level
   - Low CC, insect-like ZDR and weak boundary-layer echo are dropped as non-weather.
   - Above the cloud base (a slider, 0.3–3 km, remembered), echo becomes cloud. Weak echo (anvils, light stratiform) is a translucent veil and convective cores are opaque. Small holes and weak-echo vaults are closed, and convective columns are filled between base and top.
   - Below the base, rain shafts are translucent grey with density set by reflectivity. Hail (≥ 55 dBZ, low ZDR) is shaded icy, and lofted debris (low CC with strong echo near the ground) brown.
+  - **Supercells** (`src/level2/storms.ts`): each scan's velocities are unfolded and searched for rotation that is compact, deep and inside a tall, strong storm. Squall lines (strong echo over 85 km long) are left out unless there's debris. Each supercell gets an updraft tower with a dome, spiral bands and a wall cloud.
+  - **Rotation:** a tight couplet near the ground (25 m/s or more from beam to beam) sets the storm's clouds turning the way radar says. The turning is much faster than life, or you wouldn't see it.
+  - **Tornadoes** (`src/render/stormShape.ts`): a tight couplet with a debris signature on it (correlation of 0.80 or less in 35 dBZ or more, over at least 1 km²) gets a funnel and dust. Rope, cone, stovepipe or wedge is a guess from how much debris there is, how high it's thrown and how strong the couplet is. Photoreal mode and Ultra draw them in full detail. They are radar-indicated, not observed, and the Volume panel says so. The line above that note flies to each storm in turn.
+  - **Observed-tornado warnings** (`src/layers/observedTornadoes.ts`): under an NWS warning tagged OBSERVED at the time of the scan, a tight couplet is enough to keep the tornado on the ground without debris. The warning never does it alone: as the couplet weakens the tornado lifts and thins, and with no couplet it's gone. The tag comes from Iowa State's archive, one request per scan with rotation in it. Warnings from before about 2013 have no tag.
+  - In the archive, the map shows the warnings in force at the time on screen instead of today's, with their full text.
+  - Limits: nothing past 150 km, and a weak, brief or distant tornado often shows no debris signature.
   - The cone of silence above the radar is filled from the surrounding cloud profile.
   - Sun light (actual sun position at scan time; mid-afternoon light at night) and sky light are precomputed per voxel, and noise that travels with the cloud erodes the edges.
   - This is an interpretation: radar does not see cloud droplets, so real clouds extend beyond these edges.

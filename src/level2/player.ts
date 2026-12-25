@@ -19,6 +19,7 @@ import type { VolumeLayer, VolumeSource, Slot, VolumeStyle } from '../render/Vol
 import type { Level2Loader, VolumeKey } from './loader.ts';
 import type { Moment, Volume } from './parse.ts';
 import type { Composite, MixInput, MixResult, MotionField } from './prep.ts';
+import { judge, type Observed, type StormCell } from './storms.ts';
 import type { PrepClient } from './prepClient.ts';
 import type { PrepRequest } from './prep.worker.ts';
 
@@ -26,6 +27,8 @@ export interface PlayerHooks {
   /** loading progress: null hides the bar */
   progress(frac: number | null, label?: string): void;
   status(text: string): void;
+  /** warnings for observed tornadoes in force at a time */
+  observed(t: number): Promise<Observed[]>;
   /** the volume with the most weight on screen changed */
   shown(vol: Volume): void;
 }
@@ -46,6 +49,12 @@ interface Entry {
   failed?: string;
   base?: Base;
   basing?: Promise<Base>;
+  /** the supercells in it (clouds), and all the whirls they were picked from */
+  cells?: StormCell[];
+  found?: StormCell[];
+  /** when the warnings of its time were last asked for (performance.now), and whether they came */
+  asked?: number;
+  told?: boolean;
   srcs: Map<string, VolumeSource>;
   /** raw moments were freed; reload before preparing another field */
   compacted?: boolean;
@@ -303,6 +312,7 @@ export class VolumePlayer {
         maxRangeKm: v.maxRangeKm,
         time: e.refTime,
         topKm: b.top,
+        cells: e.cells,
         ...how,
       },
       zdrRaw: v.moments.ZDR?.data,
@@ -478,6 +488,44 @@ export class VolumePlayer {
     return e.basing;
   }
 
+  /** Look for supercells in it, once: whatever goes wrong there, the clouds still come. */
+  private async findStorms(e: Entry, v: Volume) {
+    const { REF, VEL, RHO } = v.moments;
+    if (e.cells) return;
+    if (!REF || !VEL) return void (e.found = e.cells = []);
+    e.found = await this.prep
+      .run<StormCell[]>({
+        op: 'storms',
+        input: { ref: REF.data, refW: REF.width, vel: VEL.data, velW: VEL.width, nyq: VEL.nyq ?? [], rho: RHO?.data, rhoW: RHO?.width ?? 0, tilts: v.tilts, antKm: v.antennaM / 1000, site: { lat: v.lat, lon: v.lon } },
+      })
+      .catch((err: Error) => (console.warn('storms', err.message), []));
+    e.cells = judge(e.found, [], v);
+    // (the clouds don't wait long for the warnings: they can come later. A video does.)
+    const asked = this.askObserved(e);
+    await (this.exporting ? asked : Promise.race([asked, new Promise((r) => setTimeout(r, 2500))]));
+  }
+
+  /** Weigh its whirls against the tornado warnings of the time; live, against those of right now. */
+  private async askObserved(e: Entry) {
+    if (!e.found?.length || !e.vol) return void (e.told = true);
+    e.asked = performance.now();
+    const site = { lat: e.vol.lat, lon: e.vol.lon };
+    const newest = this.live && e.key === this.list.at(-1)?.key;
+    try {
+      e.cells = judge(e.found, await this.hooks.observed(newest ? Date.now() : e.refTime), site);
+      e.told = true;
+      this.pushed.id = '';
+    } catch {
+      e.told = false; // (asked again in a while, see frame)
+    }
+  }
+
+  /** the supercells of the scan with the most weight on screen */
+  get storms(): { lat: number; lon: number; cells: StormCell[] } | null {
+    const e = this.entries.get(this.primaryKey);
+    return this.field === 'mix' && e?.vol && e.cells ? { lat: e.vol.lat, lon: e.vol.lon, cells: e.cells } : null;
+  }
+
   private prepare(e: Entry) {
     const fk = this.fieldKey();
     if (e.srcs.has(fk) || e.preparing.has(fk)) return;
@@ -494,8 +542,8 @@ export class VolumePlayer {
     }
     const how = this.mixHow();
     const isPrimary = () => this.wanted()[0] === e.key;
-    const p = this.ensureBase(e)
-      .then(async (b) => {
+    const p = Promise.all([this.ensureBase(e), field === 'mix' ? this.findStorms(e, v) : null])
+      .then(async ([b]) => {
         const site = { lat: v.lat, lon: v.lon, antKm: v.antennaM / 1000 };
         const R = Math.min(v.maxRangeKm, 460);
         const top = b.top + 1.5;
@@ -685,7 +733,7 @@ export class VolumePlayer {
     const drift: [number, number] = [this.odo!.x + dx, this.odo!.y + dy];
 
     const dt = (e: Entry) => Math.max(-MAX_DT_MIN, Math.min(MAX_DT_MIN, (T - e.refTime) / 60000));
-    const slot = (e: Entry): Slot => ({ src: e.srcs.get(fk)!, motion: m, dtMin: m ? dt(e) : 0 });
+    const slot = (e: Entry): Slot => ({ src: e.srcs.get(fk)!, cells: e.cells, motion: m, dtMin: m ? dt(e) : 0 });
     if (pair && m) return { slots: [slot(A!), slot(B!)], w: (T - A!.refTime) / (B!.refTime - A!.refTime), drift };
     return { slots: [slot(one)], w: 0, drift };
   }
@@ -765,7 +813,7 @@ export class VolumePlayer {
       const want = this.wanted()[0];
       const exact = ready.find((r) => r.key === want);
       if (exact) e = exact;
-      slots = [{ src: this.src(e, fk), motion: null, dtMin: 0 }];
+      slots = [{ src: this.src(e, fk), cells: e.cells, motion: null, dtMin: 0 }];
       id = `s|${e.key}|${fk}`;
       primary = e;
       this.morph = null;
@@ -803,8 +851,8 @@ export class VolumePlayer {
         const ramp = this.pairAt ? Math.min(1, (now - this.pairAt) / 1000) : 1;
         w = raw * ramp;
         slots = [
-          { src: this.src(A, fk), motion: pairM, dtMin: dtOf(A) },
-          { src: this.src(B, fk), motion: pairM, dtMin: dtOf(B) },
+          { src: this.src(A, fk), cells: A.cells, motion: pairM, dtMin: dtOf(A) },
+          { src: this.src(B, fk), cells: B.cells, motion: pairM, dtMin: dtOf(B) },
         ];
         id = `p|${pid}|${fk}`;
         primary = w < 0.5 ? A : B;
@@ -827,7 +875,7 @@ export class VolumePlayer {
           };
         this.lastSingle = cfg;
         primary = cfg.e;
-        const slotOf = (e: Entry, m: MotionField | null): Slot => ({ src: this.src(e, fk), motion: m, dtMin: m ? dtOf(e) : 0 });
+        const slotOf = (e: Entry, m: MotionField | null): Slot => ({ src: this.src(e, fk), cells: e.cells, motion: m, dtMin: m ? dtOf(e) : 0 });
         const to = slotOf(cfg.e, cfg.m);
         const mo = this.morph;
         const relax = mo?.trend ? TREND_RELAX_MS : 0;
@@ -914,6 +962,9 @@ export class VolumePlayer {
     if (changed || now - this.lastStatus > 1000) {
       this.lastStatus = now;
       this.hooks.status(this.describe(primary, T, slots));
+      // the warnings didn't come, or they've had time to change
+      const since = now - (primary.asked ?? now);
+      if (clouds && ((primary.told === false && since > 20000) || (this.live && since > 90000 && primary.key === this.list.at(-1)?.key))) void this.askObserved(primary);
     }
   }
 

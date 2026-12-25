@@ -1,6 +1,6 @@
-// NWS warnings through time, for a render (src/export): every storm-based warning of the
+// NWS warnings through time, for a render (src/export) and the archive: every storm-based warning of the
 // period with each of its shapes and when it held, from Iowa State's archive (IEM). So a
-// warning appears, moves and expires in the video when it really did, live or years back.
+// warning appears, moves and expires in the picture when it really did, live or years back.
 
 import type { GeoJSONSource, Map as MlMap } from 'maplibre-gl';
 import { COLORS, levelFor } from './alerts.ts';
@@ -29,8 +29,8 @@ export class WarningHistory {
     return !!this.map.getSource(WARNING_SOURCE);
   }
 
-  /** get those of a period (ms) and put them on the map */
-  async load(from: number, to: number, before?: string) {
+  /** get those of a period (ms) */
+  async fetch(from: number, to: number) {
     const iso = (t: number) => new Date(t).toISOString().slice(0, 16) + 'Z';
     const range = `${iso(from)}|${iso(to)}`;
     if (range !== this.range) {
@@ -42,13 +42,23 @@ export class WarningHistory {
         const a = Date.parse(p.utc_polygon_begin), b = Date.parse(p.utc_polygon_end);
         if (!f.geometry || !(b > a) || b < from || a > to) return [];
         const color = COLORS[p.event_label] ?? p.nws_color ?? '#9fb3c8';
-        return [{ from: a, to: b, event: p.event_label, color, box: boxOf(f.geometry), feature: { type: 'Feature', geometry: f.geometry, properties: { color, level: levelFor(p.event_label) } } }];
+        return [{ from: a, to: b, event: p.event_label, color, box: boxOf(f.geometry), feature: { type: 'Feature', geometry: f.geometry, properties: { id: p.product_id, tag: `${p.ph_sig}.${String(p.eventid).padStart(4, '0')}`, event: p.event_label, headline: p.locations, sender: `NWS ${p.wfo}`, expires: p.utc_expire, color, level: levelFor(p.event_label) } } }];
       });
       // the most significant on top
       this.items.sort((a, b) => a.feature.properties!.level - b.feature.properties!.level);
       this.range = range;
       this.shown = '';
     }
+  }
+
+  /** those in force at a time (fetch first) */
+  at(t: number): GeoJSON.Feature[] {
+    return this.items.filter((i) => i.from <= t && i.to > t).map((i) => i.feature);
+  }
+
+  /** get those of a period (ms) and put them on the map */
+  async load(from: number, to: number, before?: string) {
+    await this.fetch(from, to);
     const { map } = this;
     if (this.on) return;
     map.addSource(WARNING_SOURCE, { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });

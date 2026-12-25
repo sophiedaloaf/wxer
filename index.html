@@ -312,6 +312,10 @@
             </div>
             <label class="row check" title="Advect each scan along the estimated storm motion: smooth interpolation between scans and a live projection until the next one arrives"><span class="label">Smooth motion</span><input type="checkbox" id="vol-smooth" checked /><span class="sw"></span></label>
             <label class="row check hidden" id="vol-shadows-row" title="Shadows the clouds cast on the ground, from the sun's position at scan time"><span class="label">Cloud shadows</span><input type="checkbox" id="vol-shadows" checked /><span class="sw"></span></label>
+            <div class="vol-storms hidden" id="vol-storms">
+              <button type="button" id="vol-storm-go" class="hidden" title="Fly to the next one"></button>
+              <p>Tornadoes shown are <b>radar-indicated</b>, not observed: a tight velocity couplet with a debris signature, or within an NWS warning for an observed tornado. They weaken and lift as the couplet does. Their place and shape (rope, cone, stovepipe, wedge) are estimates. Follow NWS warnings.</p>
+            </div>
             <label class="row check"><span class="label">2D scan underneath</span><input type="checkbox" id="vol-floor" checked /><span class="sw"></span></label>
             <div class="row" id="vol-mode-row">
               <span class="label">Render</span>

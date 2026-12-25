@@ -2761,6 +2761,30 @@ body.clean .tabs {
   background: var(--white);
   color: #111;
 }
+.vol-storms p {
+  margin: 0;
+  font-size: 10.5px;
+  line-height: 1.45;
+  opacity: 0.62;
+}
+.vol-storms button {
+  margin-bottom: 6px;
+  padding: 3px 9px;
+  border: 0;
+  border-radius: 99px;
+  background: rgba(255, 255, 255, 0.1);
+  color: inherit;
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+.vol-storms button:hover {
+  background: rgba(255, 255, 255, 0.18);
+}
+.vol-storms button.torn {
+  background: rgba(255, 86, 86, 0.24);
+  color: #ffb9b2;
+}
 .vol-status {
   font-size: 11px;
   line-height: 1.45;
@@ -4531,6 +4555,15 @@ html.desktop.win-full .render-dialog {
   margin: 4px 6px 10px;
   color: var(--text-2);
   font-size: 12.5px;
+}
+.rd-link {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  text-decoration: underline;
+  cursor: pointer;
 }
 .rd-form select {
   width: 172px;

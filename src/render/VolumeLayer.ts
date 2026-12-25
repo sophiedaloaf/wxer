@@ -24,11 +24,13 @@
 // the latest one, and morphing when a new scan replaces the forecast.
 
 import * as maplibregl from 'maplibre-gl';
+import { GLSL_STORMS, MAX_STORMS, setStorms, stormsNow, type ShownStorm } from './stormShape.ts';
 import { globeView } from './globe.ts';
 import { NOISE as BILLOW_N, NOISE_FS as BILLOW_FS } from './CloudTracer.ts';
 import type { CustomLayerInterface, CustomRenderMethodInput, Map as MlMap } from 'maplibre-gl';
 import { GATE0_KM, GATE_KM, LOOKUP_MIN, LOOKUP_N, LOOKUP_STEP, tiltLookup, type Volume } from '../level2/parse.ts';
 import { echoTopKm, type MotionField } from '../level2/prep.ts';
+import type { StormCell } from '../level2/storms.ts';
 
 const WARP_N = 768;
 const NOISE_N = 32;
@@ -156,6 +158,9 @@ uniform bool u_moved;      // the camera moved since the average was made
 uniform bool u_loose;      // the average may be out of date: hold it to the new march
 uniform mat4 u_invP;
 uniform mat4 u_prevP;
+uniform int u_nSpin;
+uniform float u_spinMix[${MAX_STORMS * 2}];
+uniform vec4 u_spin[${MAX_STORMS * 2}]; // where on screen clouds turn: too quick to average much
 out vec4 frag;
 // Catmull-Rom (nine bilinear reads): looking the average up again every frame of a move
 // with plain bilinear reads would blur it more and more
@@ -174,6 +179,8 @@ void main() {
   vec4 cur = texture(u_cur, at);
   frag = cur;
   if (u_mix >= 1.0) return;
+  float turns = 0.0;
+  for (int i = 0; i < u_nSpin; i++) if (all(greaterThan(v_uv, u_spin[i].xy)) && all(lessThan(v_uv, u_spin[i].zw))) turns = max(turns, u_spinMix[i]);
   vec2 px = 1.0 / vec2(textureSize(u_cur, 0));
   vec4 hist;
   if (u_moved) {
@@ -188,7 +195,7 @@ void main() {
     if (q.w <= 0.0 || any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) return;
     hist = max(sharp(uv), 0.0);
   } else hist = texture(u_hist, v_uv);
-  if (u_loose) {
+  if (u_loose || turns > 0.0) {
     vec4 m = vec4(0.0), m2 = vec4(0.0);
     for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) {
       vec4 c = texture(u_cur, at + vec2(i, j) * px);
@@ -199,7 +206,7 @@ void main() {
     vec4 sd = 1.25 * sqrt(max(m2 / 9.0 - m * m, 0.0));
     hist = clamp(hist, m - sd, m + sd);
   }
-  frag = mix(hist, cur, u_mix);
+  frag = mix(hist, cur, max(u_mix, turns));
 }`;
 
 /** sub-pixel offsets: the (2, 3) Halton sequence, centred */
@@ -321,6 +328,15 @@ uniform float u_shadowK;  // shadow strength (0 = off)
 uniform int u_nFlash;     // lightning flashes lighting the cloud from inside
 uniform vec4 u_flash[8];  // xyz local km, w brightness
 uniform float u_flashR[8];
+#if DETAIL > 0
+#define STORM_NOISE(p, l) textureLod(u_billow, p, l).rgb
+#define STORM_TEXELS ${BILLOW_N.toFixed(1)}
+#else
+#define STORM_NOISE(p, l) textureLod(u_noise, p, l).rrr
+#define STORM_TEXELS ${NOISE_N.toFixed(1)}
+#endif
+uniform int u_fine;       // how much detail tornadoes get, 0...2
+${GLSL_STORMS}
 #else
 uniform float u_ant;      // antenna height, km MSL
 uniform sampler2D u_lut;
@@ -519,9 +535,7 @@ float around0(vec3 q0, vec3 q1) {
 #endif
   return a;
 }
-float carved(float e, float around, vec3 p, float foot, bool rough) {
-  vec3 q = vec3(p.xy - u_drift.xy, p.z * u_exag);
-  float l = log2(max(foot, 1e-3) * ${BILLOW_N.toFixed(1)});
+float heads(vec3 q, float l, bool rough) {
   vec3 a = textureLod(u_billow, q / 17.0 - vec3(0.0, 0.0, u_time * 0.0012), max(l - 4.09, 0.0)).rgb;
   vec2 small = vec2(0.5);
   if (!rough) {
@@ -530,7 +544,15 @@ float carved(float e, float around, vec3 p, float foot, bool rough) {
     small.y = textureLod(u_billow, q.zxy / 1.7 + 0.37, max(l - 0.77, 0.0)).g;
 #endif
   }
-  float n = 1.0 - (a.r * 0.16 + a.g * 0.48 + small.x * 0.25 + small.y * 0.11);
+  return 1.0 - (a.r * 0.16 + a.g * 0.48 + small.x * 0.25 + small.y * 0.11);
+}
+float carved(float e, float around, vec3 p, float foot, bool rough) {
+  float l = log2(max(foot, 1e-3) * ${BILLOW_N.toFixed(1)});
+  vec3 at;
+  vec2 wh = u_nStorm > 0 ? whirl(p, at) : vec2(0.0);
+  float n = wh.x < 0.99 ? heads(vec3(p.xy - u_drift.xy, p.z * u_exag), l, rough) : 0.0;
+  if (wh.x > 0.0) n = mix(n, heads(vec3(at.xy, p.z * u_exag), l, rough), wh.x);
+  if (wh.y > 0.0) n += 0.13 * wh.y * bands(at, u_exag);
   n = clamp((n - 0.5) * 2.0 + 0.5, 0.0, 1.0);
   float top = clamp(around * 2.6, max(e, 0.04), 1.0);
   float c = min(top * smoothstep(n * 0.8, n * 0.8 + 0.22, e / top), min(1.0, e * 1.35));
@@ -582,6 +604,17 @@ void main() {
 
   float seg = tf - tn;
   float dt = max(u_minStep, seg / u_maxSteps);
+#if CART
+  float dt0 = dt, lowIn[${MAX_STORMS}], lowOut[${MAX_STORMS}];
+  for (int i = 0; i < u_nStorm; i++) {
+    // the stretch of the ray under each storm
+    vec2 o = ro.xy - u_storm[i].xy;
+    float aa = max(dot(rd.xy, rd.xy), 1e-9), bb = dot(o, rd.xy), dd = bb * bb - aa * (dot(o, o) - LOW_R * LOW_R);
+    float z0 = (u_ground - ro.z) / (abs(rd.z) < 1e-6 ? 1e-6 : rd.z), z1 = (u_base + 0.4 - ro.z) / (abs(rd.z) < 1e-6 ? 1e-6 : rd.z);
+    lowIn[i] = max(max(min(z0, z1), (-bb - sqrt(max(dd, 0.0))) / aa), tn);
+    lowOut[i] = dd > 0.0 ? min(min(max(z0, z1), (-bb + sqrt(max(dd, 0.0))) / aa), tf) : -1.0;
+  }
+#endif
 #if DETAIL > 0
   // steps about as long as a pixel is wide there
   float fine = pixAng * u_pix;
@@ -603,6 +636,18 @@ void main() {
     if (t >= tf) break;
 #if DETAIL > 0
     dt = max(u_minStep, t * fine);
+#elif CART
+    dt = dt0;
+#endif
+#if CART
+    bool low = false;
+    float next = 1e9;
+    for (int k = 0; k < u_nStorm; k++) {
+      if (t >= lowIn[k] && t < lowOut[k]) low = true;
+      else if (t < lowIn[k] && lowOut[k] > lowIn[k]) next = min(next, lowIn[k] - t);
+    }
+    float px = t * pixAng * u_pix;  // what a pixel covers there
+    if (low) dt = min(dt, lowStride(ro + rd * t, px, u_fine));
 #endif
     vec3 p = ro + rd * t;
     if (u_clip.w > 0.5 && dot(u_clip.xy, p.xy) + u_clip.z > 0.0) {
@@ -622,6 +667,10 @@ void main() {
 #else
     vec3 q1 = q0;
 #endif
+#if CART
+    e0 = min(e0, next);
+    vis = vis || low;
+#endif
     if (!vis) {
       // empty cell: jump to its far side, staying on the step lattice
       float tNew = t + max(e0, 0.0) + 1e-3;
@@ -634,21 +683,25 @@ void main() {
     t += dt;
 #if CART
     vec4 s = cloudMix(q0, q1);
+    vec3 hang = vec3(0.0);
+    if (low) {
+      hang = under(p, u_time, px, u_fine, true);
+      s.r *= cleared(p);
+    }
     float ext = s.r;
 #if DETAIL > 0
-    if (ext < 0.004) { t += dt; continue; }  // (strides through clear air)
+    if (max(ext, hang.x) < 0.004) { if (!low) t += dt; continue; }  // (strides through clear air)
     float foot = t * fine, near = around0(q0, q1);
-    ext = carved(ext, near, p, foot, false);
-    if (ext <= 0.002) continue;
+    if (ext >= 0.004) ext = carved(ext, near, p, foot, false);
+    if (max(ext, hang.x) <= 0.002) continue;
     float sigma = sigmaOf(ext);
-    float alpha = 1.0 - exp(-sigma * dt);
     // The billows shade themselves: a short walk toward the sun through the same detail,
     // then the grid's own light for all the cloud beyond. Light scattered many times gets
     // through far more than a straight ray would: the slower terms.
     float od = 0.0, reach = 0.0, st = ${detail > 1 ? '0.12' : '0.22'};
     vec4 v = s;
     vec3 o = vec3(0.0);
-    if (acc.a < 0.9) {
+    if (acc.a < 0.9 && hang.x <= ext) {
       for (int k = 0; k < ${detail > 1 ? 6 : 3}; k++) {
         o = u_sun * (reach + st * 0.6);
         v = cloudMix(q0 + o, q1 + o);
@@ -667,7 +720,7 @@ void main() {
     skyT *= 0.45 + 0.55 * exp(-sigmaOf(carved(v.r, near, p + o, 0.3, true)) * 0.2);
 #endif
 #else
-    if (ext < 0.004) continue;
+    if (max(ext, hang.x) < 0.004) continue;
     // cloud edges billow: erode thin extinction with noise that travels with the cloud
     float above = smoothstep(u_base - 0.3, u_base + 0.3, p.z);
     // Fine detail evolves in place: three offset copies of the noise fade in and out
@@ -695,18 +748,36 @@ void main() {
     fine = mix(fine, 0.5, smoothstep(1.0, 3.0, foot));
     coarse = mix(coarse, 0.5, smoothstep(3.0, 8.0, foot));
     float nz = coarse * 0.62 + fine * 0.38;
+    if (u_nStorm > 0) {
+      vec3 at;
+      vec2 wh = whirl(p, at);
+      if (wh.x > 0.0) nz = mix(nz, textureLod(u_noise, at * vec3(0.07, 0.07, 0.16), lc).r * 0.62 + textureLod(u_noise, at * vec3(0.19, 0.19, 0.4), lf).r * 0.38, wh.x);
+      nz += 0.13 * wh.y * bands(at, u_exag);
+    }
     float er = clamp(ext * 1.35 - 0.75 * nz * (1.0 - ext) - 0.06, 0.0, 1.0);
     ext = mix(ext, er, above);
-    if (ext <= 0.0) continue;
+    if (max(ext, hang.x) <= 0.0) continue;
     float sigma = ext * 6.0 * u_density;
-    float alpha = 1.0 - exp(-sigma * dt);
     float sunT = pow(s.g, 0.65);
     float skyT = s.a;
 #endif
+    if (hang.x > ext) {
+      ext = hang.x;
+      sunT = hang.z;
+      skyT = mix(0.2, 0.3, hang.y);
+      sigma = max(sigma, ext * LOW_SIGMA * u_density);
+    }
+    float alpha = 1.0 - exp(-sigma * dt);
     vec3 alb = albedoOf(s.b);
+    // (droplets to dirt; the shading below multiplies by the grid's own)
+    vec3 tint = vec3(1.0);
+    if (hang.x > 0.0 && hang.x >= ext) {
+      tint = mix(vec3(0.74, 0.77, 0.81), vec3(0.4, 0.355, 0.305), hang.y) / max(alb, 0.05);
+      alb *= tint;
+    }
     // forward scattering brightens edges seen against the sun (silver lining)
     float fwd = pow(max(dot(rd, u_sun), 0.0), 6.0) * (1.0 - ext) * 0.8;
-    vec3 col = shade(s, sunT, skyT, fwd);
+    vec3 col = shade(s, sunT, skyT, fwd) * tint;
 #if DETAIL > 0
     // (a soft shoulder: sunlit heads keep their shape instead of all reaching white)
     col = 1.0 - exp(-col * vec3(1.42, 1.44, 1.5));
@@ -1093,6 +1164,8 @@ export type VolumeSource = PolarSource | CartSource;
 
 export interface Slot {
   src: VolumeSource;
+  /** the supercells in it (clouds) */
+  cells?: StormCell[];
   motion: MotionField | null;
   /** advection time, minutes (display time − scan time; already scaled by any motion ramp) */
   dtMin: number;
@@ -1179,6 +1252,8 @@ export class VolumeLayer implements CustomLayerInterface {
   moving = 0.35;
   /** how finely clouds are drawn */
   detail: VolumeDetail = 0;
+  /** among photographed cities (Photoreal): tornadoes as detailed as they come */
+  vivid = false;
   /** Ultra: reflections of the clouds in water, and light bounced between clouds and ground */
   bounce = false;
   /** how far off the building at a pixel is, and what sets that up (SceneLight's GLSL_STANDS) */
@@ -1207,7 +1282,7 @@ export class VolumeLayer implements CustomLayerInterface {
     // (without it, 8 bits: the average settles a little less finely)
     this.histFloat = !!(g.getExtension('EXT_color_buffer_float') ?? g.getExtension('EXT_color_buffer_half_float'));
     this.resolve = compile(g, QUAD_VS, RESOLVE_FS);
-    for (const n of ['u_cur', 'u_hist', 'u_dist', 'u_shift', 'u_mix', 'u_moved', 'u_loose', 'u_invP', 'u_prevP']) this.rloc[n] = g.getUniformLocation(this.resolve, n);
+    for (const n of ['u_cur', 'u_hist', 'u_dist', 'u_shift', 'u_mix', 'u_moved', 'u_loose', 'u_invP', 'u_prevP', 'u_nSpin', 'u_spin', 'u_spinMix']) this.rloc[n] = g.getUniformLocation(this.resolve, n);
     this.comp = compile(g, QUAD_VS, COMPOSITE_FS(this.stands?.glsl ?? 'float standsZ(vec2 uv) { return 2.0; }'));
     for (const n of ['u_tex', 'u_opacity', 'u_smooth', 'u_gi', 'u_bounce']) this.cloc[n] = g.getUniformLocation(this.comp, n);
     this.quad = g.createBuffer()!;
@@ -1272,6 +1347,7 @@ export class VolumeLayer implements CustomLayerInterface {
     // w > 1 extrapolates past the second volume (live cloud trend); only cloud volumes use it
     const hi = this.slots[0]?.src.kind === 'cart' ? 2 : 1;
     this.w = this.slots.length > 1 ? Math.max(0, Math.min(hi, w)) : 0;
+    this.storms = this.slots[0]?.src.kind === 'cart' ? stormsNow(this.slots, this.w) : [];
     this.version++;
     this.map?.triggerRepaint();
   }
@@ -1281,6 +1357,9 @@ export class VolumeLayer implements CustomLayerInterface {
     if (!this.slots.length) return null;
     return this.slots.length > 1 && this.w >= 0.5 ? this.slots[1] : this.slots[0];
   }
+
+  /** the supercells being drawn, where they are now */
+  storms: ShownStorm[] = [];
 
   get hasData() {
     return this.slots.length > 0;
@@ -1660,7 +1739,7 @@ export class VolumeLayer implements CustomLayerInterface {
     this.ensureTarget(w, h);
 
     // Re-march only when something that affects the picture changed.
-    const opts = `${s0.lat},${s0.lon}|${this.exaggeration}|${this.map?.getTerrain()?.exaggeration ?? 0}|${this.shadows}|${this.mode}|${this.lighting}|${this.maxSteps}|${this.minStep}|${this.detail}`;
+    const opts = `${s0.lat},${s0.lon}|${this.exaggeration}|${this.map?.getTerrain()?.exaggeration ?? 0}|${this.shadows}|${this.mode}|${this.lighting}|${this.maxSteps}|${this.minStep}|${this.detail}|${this.vivid}`;
     let key = `${this.version}|${w}x${h}|${opts}`;
     for (let i = 0; i < 16; i++) key += '|' + inv[i].toPrecision(9);
     const lit = cart && this.bounce && this.histFloat;
@@ -1931,6 +2010,28 @@ export class VolumeLayer implements CustomLayerInterface {
     g.blendFunc(g.ONE, g.ONE_MINUS_SRC_ALPHA);
   }
 
+  /** the boxes on screen (0…1) that hold turning clouds, and how much of each new march they take */
+  private spinning(P: Float64Array) {
+    const out: { box: number[]; mix: number }[] = [];
+    const base = (this.slots[0]?.src.antKm ?? 0) + (this.style?.baseKm ?? 1.2);
+    for (const [s, torn] of this.storms.flatMap((s) => [[s, false], [s, true]] as const)) {
+      if (s.k * (torn ? s.torn : s.tight) < 0.02) continue;
+      const box = [1, 1, 0, 0], r = torn ? 2.6 : s.r * 2.2, tall = torn ? base : s.top + 1.5;
+      for (let i = 0; i < 8; i++) {
+        const x = s.x + (i & 1 ? r : -r), y = s.y + (i & 2 ? r : -r), z = i & 4 ? tall : 0;
+        const w = P[3] * x + P[7] * y + P[11] * z + P[15];
+        if (w <= 0) {
+          box.splice(0, 4, 0, 0, 1, 1);
+          break;
+        }
+        const u = ((P[0] * x + P[4] * y + P[8] * z + P[12]) / w) * 0.5 + 0.5, v = ((P[1] * x + P[5] * y + P[9] * z + P[13]) / w) * 0.5 + 0.5;
+        box.splice(0, 4, Math.min(box[0], u), Math.min(box[1], v), Math.max(box[2], u), Math.max(box[3], v));
+      }
+      out.push({ box, mix: torn ? 0.5 : 0.25 });
+    }
+    return out;
+  }
+
   /** Average the march just made into the ones before it. */
   private average(g: WebGL2RenderingContext, view: { opts: string; P: Float64Array; inv: Float64Array }, w: number, h: number, W: number, H: number, off: readonly number[]) {
     if (this.histSize[0] !== W || this.histSize[1] !== H) {
@@ -1977,6 +2078,12 @@ export class VolumeLayer implements CustomLayerInterface {
     g.uniform1i(this.rloc.u_cur, 0);
     g.uniform1i(this.rloc.u_hist, 1);
     g.uniform1i(this.rloc.u_dist, 2);
+    const spins = this.spinning(view.P);
+    g.uniform1i(this.rloc.u_nSpin, spins.length);
+    if (spins.length) {
+      g.uniform4fv(this.rloc.u_spin, new Float32Array(spins.flatMap((s) => s.box)));
+      g.uniform1fv(this.rloc.u_spinMix, new Float32Array(spins.map((s) => s.mix)));
+    }
     g.uniform2f(this.rloc.u_shift, off[0] / w, off[1] / h);
     g.uniform1f(this.rloc.u_mix, share);
     g.uniform1i(this.rloc.u_moved, moved ? 1 : 0);
@@ -2089,6 +2196,8 @@ export class VolumeLayer implements CustomLayerInterface {
       bind(g.TEXTURE_3D, this.fixed.noise!, 'u_noise');
       g.uniform1f(L('u_base'), src.antKm + (style.baseKm ?? 1.2));
       g.uniform1f(L('u_time'), this.animTime);
+      setStorms(g, L, this.storms, this.animTime);
+      g.uniform1i(L('u_fine'), this.vivid ? (this.detail ? 2 : 1) : this.detail);
       const by = this.drift ?? this.carried;
       g.uniform3f(L('u_drift'), by[0], by[1], this.drift ? 1 : 0);
       if (this.detail && !ssr) bind(g.TEXTURE_3D, this.fixed.billow!, 'u_billow');

@@ -99,6 +99,37 @@ export function readWarning(p: Record<string, unknown>, color: string): WarningT
   };
 }
 
+/** An archived warning's text (IEM), read like a live one. p: as WarningHistory keeps it */
+export async function readProduct(p: Record<string, string>): Promise<WarningText> {
+  const r = await fetch(`https://mesonet.agron.iastate.edu/api/1/nwstext/${encodeURIComponent(p.id)}`, { signal: AbortSignal.timeout(12000) });
+  if (!r.ok) throw new Error(`warning text ${r.status}`);
+  const all = (await r.text()).replace(/\r/g, '').split('$$');
+  // (an update can hold several warnings; the VTEC line says which is which)
+  const raw = all.find((s) => s.includes(`.${p.tag}.`)) ?? all[0];
+  const tag = (re: RegExp) => re.exec(raw)?.[1].trim();
+  const params: Record<string, string[]> = {};
+  const add = (k: string, v?: string) => void (v && (params[k] = [v]));
+  add('tornadoDetection', tag(/^TORNADO\.\.\.(.+)$/m));
+  add('tornadoDamageThreat', tag(/^TORNADO DAMAGE THREAT\.\.\.(.+)$/m));
+  add('thunderstormDamageThreat', tag(/^THUNDERSTORM DAMAGE THREAT\.\.\.(.+)$/m));
+  add('flashFloodDetection', tag(/^FLASH FLOOD\.\.\.(.+)$/m));
+  add('flashFloodDamageThreat', tag(/^FLASH FLOOD DAMAGE THREAT\.\.\.(.+)$/m));
+  add('maxHailSize', tag(/^(?:MAX )?HAIL(?: SIZE)?\.\.\.[<>]?(.+?)(?: ?IN)?$/m));
+  add('hailThreat', tag(/^HAIL THREAT\.\.\.(.+)$/m));
+  add('maxWindGust', tag(/^(?:MAX )?WIND(?: GUST)?\.\.\.[<>]?(.+)$/m));
+  add('windThreat', tag(/^WIND THREAT\.\.\.(.+)$/m));
+  const mot = /^TIME\.\.\.MOT\.\.\.LOC \S+ (\d+)DEG (\d+)KT/m.exec(raw);
+  if (mot) add('eventMotionDescription', `${mot[1]}DEG...${mot[2]}KT`);
+  // the words between the codes at the top and the coordinates at the end
+  const body = raw.split(/^(?:&&|LAT\.\.\.LON)/m)[0].replace(/^[\s\S]*?\/O\.[^\n]*\n(?:\/[^\n]*\n)*/, '')
+    // (the counties and the time are shown above it)
+    .replace(/^(?:[^\n]*-\n)*\d{3,4} [AP]M [^\n]*\n/, '')
+    .trim();
+  const [description, instruction = ''] = body.split(/^PRECAUTIONARY\/PREPAREDNESS ACTIONS\.\.\.\s*/m);
+  const sent = /^(\d{4})(\d\d)(\d\d)(\d\d)(\d\d)-/.exec(p.id);
+  return readWarning({ event: p.event, senderName: p.sender, areaDesc: p.headline, sent: sent ? `${sent[1]}-${sent[2]}-${sent[3]}T${sent[4]}:${sent[5]}:00Z` : '', expires: p.expires, description: description.trim(), instruction: instruction.trim(), parameters: params }, p.color);
+}
+
 /**
  * NWS text is wrapped by hand at 60 to 70 columns, which breaks badly in a narrow panel.
  * Join a line to the next only where the next word would not have fitted, so that lists,

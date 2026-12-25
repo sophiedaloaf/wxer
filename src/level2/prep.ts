@@ -8,6 +8,7 @@
 // - buildMix: a "what the clouds look like" volume derived from all moments,
 //   resampled to a Cartesian grid with precomputed sun and sky lighting
 
+import type { StormCell } from './storms.ts';
 import { blockMatch, denseField, downsample, median, type Vec } from '../nowcast/motion.ts';
 import { GATE0_KM, GATE_KM, LOOKUP_MIN, LOOKUP_N, LOOKUP_STEP, RE_KM, ROWS, tiltLookup, type Moment } from './parse.ts';
 
@@ -436,6 +437,8 @@ export interface MixInput {
   time: number;
   baseKm: number; // cloud base above ground
   topKm: number;
+  /** the supercells in it (storms.ts): each gets its updraft tower */
+  cells?: StormCell[];
   /** reflectivity limits (dBZ): weaker echo is left out, stronger is capped */
   minDbz?: number;
   maxDbz?: number;
@@ -878,6 +881,29 @@ export function buildMix(inp: MixInput): MixResult {
     for (let k = lo + 1; k < hi; k++) {
       const v = k * NN + c;
       if (P[v] < 200) P[v] = 200;
+    }
+  }
+
+  // Supercells: a solid tower of cloud around the rotation, where the radar sees little
+  // (rain hasn't formed yet in so strong an updraft), its dome standing above the rest.
+  for (const c of inp.cells ?? []) {
+    const out = c.r * 1.5;
+    const i0 = Math.max(0, Math.floor((c.x - out + R) / cell)), i1 = Math.min(N - 1, Math.ceil((c.x + out + R) / cell));
+    const j0 = Math.max(0, Math.floor((c.y - out + R) / cell)), j1 = Math.min(N - 1, Math.ceil((c.y + out + R) / cell));
+    const DOME = 1.3; // km
+    for (let k = kBase; k < NZ; k++) {
+      const z = (k + 0.5) * dz, over = z - c.top;
+      if (over >= DOME) break;
+      const u = clamp01((z - groundKm - inp.baseKm) / Math.max(1, c.top - groundKm - inp.baseKm));
+      // a broad foot, a waist, and wider again where it meets the anvil
+      const rad = over > 0 ? c.r * 1.1 * Math.sqrt(1 - (over / DOME) ** 2) : c.r * (0.95 - 0.35 * smooth(u, 0, 0.4) + 0.5 * smooth(u, 0.5, 1));
+      for (let j = j0; j <= j1; j++)
+        for (let i = i0; i <= i1; i++) {
+          const d = Math.hypot(-R + (i + 0.5) * cell - c.x, -R + (j + 0.5) * cell - c.y);
+          const p = Math.round(235 * (1 - smooth(d, rad - 0.6, rad + 0.6)));
+          const v = k * NN + j * N + i;
+          if (p > P[v]) P[v] = p;
+        }
     }
   }
 

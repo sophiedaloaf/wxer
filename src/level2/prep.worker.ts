@@ -2,12 +2,14 @@
 // Volume preparation off the main thread: smoothing, occupancy grids,
 // composites, motion fields and the realistic-cloud mix volume.
 import type { Moment } from './parse.ts';
+import { findStorms, type StormInput } from './storms.ts';
 import { buildMix, compositeRef, echoTopKm, motionBetween, polarOccupancy, smoothMoment, type Composite, type MixInput, type Site } from './prep.ts';
 
 export type PrepRequest =
   | { op: 'base'; ref: Uint8Array; W: number; tilts: number[]; antKm: number; maxRangeKm: number }
   | { op: 'field'; m: Moment; data: Uint8Array; W: number; smooth: boolean; tilts: number[]; antKm: number; site: Site; R: number; top: number }
   | { op: 'mix'; input: MixInput; zdrRaw?: Uint8Array; rhoRaw?: Uint8Array }
+  | { op: 'storms'; input: StormInput }
   | { op: 'motion'; a: Composite; b: Composite; dtMin: number };
 
 const post = (msg: unknown, transfer: Transferable[] = []) => (self as unknown as Worker).postMessage(msg, transfer);
@@ -33,6 +35,8 @@ self.onmessage = (ev: MessageEvent<{ id: number; req: PrepRequest }>) => {
       if (req.rhoRaw) inp.rho = smoothMoment(req.rhoRaw, inp.dopW, T, 'RHO');
       const res = buildMix(inp);
       post({ id, res }, [res.rgba.buffer, res.occ.buffer, res.shadow.buffer]);
+    } else if (req.op === 'storms') {
+      post({ id, res: findStorms(req.input) });
     } else if (req.op === 'motion') {
       const res = motionBetween(req.a, req.b, req.dtMin);
       post({ id, res }, [res.field.buffer]);

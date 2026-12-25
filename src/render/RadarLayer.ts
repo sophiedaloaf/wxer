@@ -652,7 +652,7 @@ export class RadarLayer implements CustomLayerInterface {
         const center = f.center;
         this.groundTimer = window.setTimeout(() => {
           this.groundTimer = 0;
-          this.sampleGround(mesh, center);
+          if (this.meshes.get(mesh.key) === mesh) this.sampleGround(mesh, center); // (it may be gone by now)
         }, 120);
       }
     }

@@ -22,6 +22,7 @@
 import { sleep } from '../export/wait.ts';
 import { sunPosition } from '../level2/prep.ts';
 import type { MotionField } from '../level2/prep.ts';
+import { GLSL_STORMS, setStorms, stormsNow } from './stormShape.ts';
 import type { CartSource, Slot } from './VolumeLayer.ts';
 
 const BOUNCES = 40;
@@ -188,6 +189,11 @@ uniform sampler2D u_water;  // the water in view (WaterLayer's surface)
 uniform int u_hasSolid;
 uniform sampler2D u_solid;  // buildings standing in front of it
 out vec4 frag;
+#define STORM_DARK
+float rnd();
+#define STORM_NOISE(p, l) textureLod(u_noise, p, l).rgb
+#define STORM_TEXELS ${NOISE.toFixed(1)}
+${GLSL_STORMS}
 
 uvec4 S;
 float rnd() {
@@ -204,14 +210,7 @@ bool soft = false;  // light that has scattered a few times: the finest detail m
 
 const vec2 SMALL = vec2(0.5, 0.5);  // …so it gets their averages
 const int SOFT = 4;
-float sigmaAt(vec3 p) {
-  vec2 v = textureLod(u_vol, vec3((p.xy + u_box.x) / (2.0 * u_box.x), p.z / u_box.y), 0.0).rg;
-  mat = v.g;
-  if (v.r < 0.004) return 0.0;
-  if (p.z < u_base - 0.25) return sigmaOf(v.r);
-  // the noise is carried along with the storms, and stretched like the scene is
-  vec3 q = vec3(p.xy - u_drift, p.z * u_exag);
-  float l = log2(max(foot, 1e-3) * ${NOISE.toFixed(1)});
+float heads(vec3 q, float l) {
   vec3 a = textureLod(u_noise, q / 17.0 - vec3(0.0, 0.0, u_time * 0.006), max(l - log2(17.0), 0.0)).rgb;
   vec2 small = vec2(SMALL);
   if (!soft) {
@@ -219,10 +218,34 @@ float sigmaAt(vec3 p) {
     small.y = textureLod(u_noise, q.zxy / 1.7 + 0.37, max(l - log2(1.7), 0.0)).g;
   }
   // rounded heads outward, wisps where it's thin
-  float n = 1.0 - (a.r * 0.16 + a.g * 0.48 + small.x * 0.25 + small.y * 0.11);
+  return 1.0 - (a.r * 0.16 + a.g * 0.48 + small.x * 0.25 + small.y * 0.11);
+}
+float cloudSigma(vec3 p) {
+  vec2 v = textureLod(u_vol, vec3((p.xy + u_box.x) / (2.0 * u_box.x), p.z / u_box.y), 0.0).rg;
+  mat = v.g;
+  if (u_nStorm > 0) v.r *= cleared(p);
+  if (v.r < 0.004) return 0.0;
+  if (p.z < u_base - 0.25) return sigmaOf(v.r);
+  // the noise is carried along with the storms, and stretched like the scene is
+  float l = log2(max(foot, 1e-3) * ${NOISE.toFixed(1)});
+  vec3 at;
+  vec2 wh = u_nStorm > 0 ? whirl(p, at) : vec2(0.0);
+  // (between turning and not: one or the other each time, which averages out)
+  float n = heads(vec3(wh.x > 0.0 && rnd() < wh.x ? at.xy : p.xy - u_drift, p.z * u_exag), l);
+  if (wh.y > 0.0) n += 0.13 * wh.y * bands(at, u_exag);
   n = clamp((n - 0.5) * 2.0 + 0.5, 0.0, 1.0);
   float top = max(v.r, textureLod(u_max, vec3((p.xy + u_box.x) / (2.0 * u_box.x), p.z / u_box.y), 0.0).r);
   return sigmaOf(mix(v.r, carve(v.r, n, top), smoothstep(u_base - 0.25, u_base + 0.25, p.z)));
+}
+
+float sigmaAt(vec3 p) {
+  float s = cloudSigma(p);
+  if (u_nStorm == 0 || p.z > u_base + 0.4) return s;
+  vec3 hang = under(p, u_time, foot, soft ? 0 : 2, false);
+  float h = hang.x * LOW_SIGMA * u_density;
+  if (h <= s) return s;
+  mat = hang.y > 0.5 ? 0.88 : 0.05;
+  return h;
 }
 
 // the block p is in: the most extinction there can be in it, and how far out of it is
@@ -235,7 +258,12 @@ float boundAt(vec3 p, vec3 d, out float leave) {
   leave = max(min(min(t.x, t.y), t.z), 0.0) + 1e-3;
   if (any(lessThan(c, vec3(0.0))) || any(greaterThanEqual(c, u_blocks))) return -1.0;
   float e = texelFetch(u_max, ivec3(c), 0).r;
-  return e < 0.004 ? 0.0 : sigmaOf(min(1.0, e * 1.35));
+  float s = e < 0.004 ? 0.0 : sigmaOf(min(1.0, e * 1.35));
+  // (what hangs under a storm isn't in the grid)
+  if (lo.z < u_base + 0.4)
+    for (int i = 0; i < u_nStorm; i++)
+      if (length(clamp(u_storm[i].xy, lo.xy, lo.xy + u_blockKm.xy) - u_storm[i].xy) < LOW_R) s = max(s, LOW_SIGMA * u_density);
+  return s;
 }
 
 // on to the next droplet it meets (false: out of the clouds)
@@ -362,9 +390,8 @@ void main() {
     // followed as fewer, even scatters through thinner cloud, which comes to the same.
     bool sharp = b < 2;
     soft = b >= SOFT;
-    if (sharp) L += T * u_sunE * phase(dot(d, u_sun)) * through(p, u_sun, 1.0);
     // (deep in, the sun is looked for at every other scatter, and counted twice)
-    else if (b < 5 || rnd() < 0.5) L += T * u_sunE * (b < 5 ? 0.25 : 0.5) / PI * through(p, u_sun, EVEN);
+    if (b < 5 || rnd() < 0.5) L += T * u_sunE * (sharp ? phase(dot(d, u_sun)) : (b < 5 ? 0.25 : 0.5) / PI) * through(p, u_sun, sharp ? 1.0 : EVEN);
     if (sharp) {
       float g = rnd() < 0.75 ? 0.8 : -0.25, q = (1.0 - g * g) / (1.0 - g + 2.0 * g * rnd());
       d = around(d, (1.0 + g * g - q * q) / (2.0 * g));
@@ -510,6 +537,7 @@ export class CloudTracer {
     }
     const acc = this.acc;
     const vol = this.vol!;
+    const storms = stormsNow(scene.slots, scene.w);
     const bind = () => {
       // (other layers may have drawn between samples)
       this.baseState();
@@ -533,6 +561,7 @@ export class CloudTracer {
       g.uniform1f(L('u_base'), base);
       g.uniform2f(L('u_drift'), ...scene.drift);
       g.uniform1f(L('u_time'), scene.clock);
+      setStorms(g, L, storms, scene.clock);
       g.uniform1f(L('u_ground'), scene.groundKm);
       g.uniform1f(L('u_shadowK'), scene.shadows ? 0.62 * light.day : 0);
       g.uniform3f(L('u_sun'), ...light.dir);

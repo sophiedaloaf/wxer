@@ -12,6 +12,7 @@ import { GLOBE_PROJECTION } from './render/globe.ts';
 import { NIGHT_LIGHTS_SOURCE, NightLayer } from './render/NightLayer.ts';
 import { sunEcef, sunLocal } from './sun.ts';
 import { VolumeLayer, echoTop as echoTopKm, type VolumeStyle } from './render/VolumeLayer.ts';
+import { shapeOf } from './level2/storms.ts';
 import { VolumePlayer } from './level2/player.ts';
 import { PrepClient } from './level2/prepClient.ts';
 import { Level2Loader, listVolumes, type VolumeKey } from './level2/loader.ts';
@@ -39,6 +40,7 @@ import { ScanCard } from './ui/scanCard.ts';
 import { MOSAICS, mosaicFrame, mosaicLegendUrl, mosaicTimes, iemCompositeFrame, iemCompositeTimes, hrrrRun, hrrrFrame } from './layers/sources.ts';
 import { AlertsLayer } from './layers/alerts.ts';
 import { WarningHistory, WARNING_SOURCE } from './layers/warningHistory.ts';
+import { observedTornadoes } from './layers/observedTornadoes.ts';
 import type { StampLegend } from './export/stamp.ts';
 import { DiscussionLayer, showDiscussion } from './layers/discussions.ts';
 import { initStreams } from './ui/streams.ts';
@@ -494,6 +496,7 @@ const buildings = new BuildingLayer(
 // Trees, shrubs, grass: drawn along with the buildings
 const plants = new Plants(() => buildings.tilesUrl, GLSL_SHADOW);
 buildings.plants = plants;
+let googleCredits = '';
 const photo = GOOGLE_KEY ? new PhotoTiles(GOOGLE_KEY, GLSL_SHADOW) : null;
 buildings.photo = photo;
 if (photo) {
@@ -505,7 +508,7 @@ if (photo) {
   const text = document.createElement('span');
   box.append(Object.assign(new Image(), { src: './google-maps-logo.svg', alt: 'Google Maps' }), text);
   map.addControl({ onAdd: () => box, onRemove: () => box.remove() }, 'bottom-right');
-  photo.onCredits = (t) => (text.textContent = t);
+  photo.onCredits = (t) => (text.textContent = googleCredits = t);
   photo.lights.vectors = () => buildings.tilesUrl;
   photo.onProblem = (t) => {
     toast(t);
@@ -1192,6 +1195,7 @@ $('toggles').addEventListener('click', (e) => {
   if (k === 'underlay') ensureUnderlay();
 });
 function applyToggles() {
+  updatePastWarnings();
   alerts.setVisible(state.toggles.alerts);
   discussions.setVisible(state.toggles.discussions);
   outlook.setVisible(state.toggles.outlook);
@@ -1893,6 +1897,37 @@ function showIndex(i: number) {
   updateTimeUI();
   renderLegend();
   refreshInspector();
+  updatePastWarnings();
+}
+
+/** In the archive the map has the warnings that were in force then, not today's. */
+const pastWarnings = new WarningHistory(map);
+let pastKey = '', pastRetry = 0;
+function updatePastWarnings() {
+  if (exporting) return;
+  const f = allFrames();
+  if (state.archiveEnd === null || !f.length) {
+    pastKey = '';
+    return alerts.setPast(null);
+  }
+  if (!state.toggles.alerts) return;
+  const from = f[0].time, to = f[f.length - 1].time, key = `${from}|${to}`;
+  const show = () => alerts.setPast(pastWarnings.at(allFrames()[state.index]?.time ?? from));
+  if (key !== pastKey) {
+    pastKey = key;
+    clearTimeout(pastRetry);
+    pastWarnings.fetch(from, to).then(
+      () => key === pastKey && show(),
+      () => {
+        if (key !== pastKey) return;
+        pastRetry = window.setTimeout(() => {
+          pastKey = '';
+          updatePastWarnings();
+        }, 20000);
+      },
+    );
+  }
+  show();
 }
 
 // ---------------------------------------------------------------------------
@@ -3731,9 +3766,25 @@ vol.th.mix = state.cloudBase;
 
 function setVolStatus(text: string) {
   $('vol-status').textContent = text;
+  showStorms();
 }
 
-const player = new VolumePlayer(volumeLayer, level2, prepClient, {
+/** Clouds: what supercells the scan has, in a line that flies to each in turn. */
+let stormAt = -1;
+function showStorms() {
+  const cells = player?.storms?.cells ?? [];
+  const down = cells.filter((c) => c.torn === 1), seen = down.filter((c) => c.seen).length, torn = down.length;
+  const fading = cells.filter((c) => c.torn > 0 && c.torn < 1).length, tight = cells.filter((c) => c.tight && !c.torn).length;
+  const kinds = [...new Set(down.map((c) => shapeOf(c.size)))].join(', ');
+  const n = (k: number, one: string) => (k ? `${k} ${one}${k > 1 ? 's' : ''}` : '');
+  const text = [torn ? `${[n(seen, 'NWS-observed tornado').replace(/tornados$/, 'tornadoes'), n(torn - seen, 'tornado signature')].filter(Boolean).join(' · ')} (likely ${kinds})` : '', fading ? `${fading} weakening or lifted` : '', n(tight, 'tight couplet'), n(cells.length - torn - fading - tight, 'other supercell')].filter(Boolean).join(' · ').replace(/^(\d+) other /, '$1 ');
+  const b = $('vol-storm-go');
+  b.classList.toggle('hidden', !cells.length);
+  b.classList.toggle('torn', torn + fading > 0);
+  if (b.textContent !== text) (b.textContent = text), (stormAt = -1);
+}
+
+const player: VolumePlayer = new VolumePlayer(volumeLayer, level2, prepClient, {
   progress(frac, label) {
     const bar = $('vol-progress');
     const fill = bar.firstElementChild as HTMLElement;
@@ -3747,6 +3798,7 @@ const player = new VolumePlayer(volumeLayer, level2, prepClient, {
     if (label) setVolStatus(label);
   },
   status: setVolStatus,
+  observed: observedTornadoes,
   shown(v) {
     volTilts = v;
     updateStats();
@@ -3897,6 +3949,8 @@ function setVolField(field: string, write = true) {
   // the mix has its own look: surface/cloud styles don't apply
   $('vol-mode-row').classList.toggle('hidden', !!f.mix);
   $('vol-shadows-row').classList.toggle('hidden', !f.mix);
+  $('vol-storms').classList.toggle('hidden', !f.mix);
+  showStorms();
   player.setField(field);
   player.style(volStyle());
   updateSection();
@@ -3907,6 +3961,20 @@ $<HTMLInputElement>('vol-on').addEventListener('change', (e) => setVolumeOn((e.t
 $('vol-field').addEventListener('click', (e) => {
   const b = (e.target as HTMLElement).closest<HTMLElement>('button');
   if (b) setVolField(b.dataset.v!);
+});
+$('vol-storm-go').addEventListener('click', () => {
+  const s = player.storms, now = volumeLayer.storms;
+  if (!s || !now.length) return;
+  const c = now[(stormAt = (stormAt + 1) % now.length)]; // (the worst comes first)
+  const o = maplibregl.MercatorCoordinate.fromLngLat([s.lon, s.lat]), k = o.meterInMercatorCoordinateUnits() * 1000;
+  const center = new maplibregl.MercatorCoordinate(o.x + c.x * k, o.y - c.y * k).toLngLat();
+  // a tornado: from under the cloud base; any other supercell: from above the cloud tops
+  const near = c.torn > 0.5, km = near ? 6.5 : 85;
+  const pitch = near ? Math.max(72, Math.min(83, (Math.acos((vol.th.mix * volumeLayer.exaggeration * 0.5) / km) * 180) / Math.PI)) : 68;
+  const px = map.getCanvas().clientHeight / 2 / Math.tan((map.getVerticalFieldOfView() * Math.PI) / 360);
+  const zoom = Math.log2((px / km) * 40075 * Math.cos((center.lat * Math.PI) / 180) / 512);
+  // looking north: most storms rain on their far side from there
+  map.flyTo({ center, zoom, pitch, bearing: 0, duration: 2500 });
 });
 let baseTimer = 0;
 $<HTMLInputElement>('vol-th').addEventListener('input', (e) => {
@@ -4171,6 +4239,7 @@ setInterval(() => {
   if (mirror !== ocean.mirror) ocean.mirror = mirror;
   light.wantWater = volGfx.bounce && clouds.stormClouds;
   player.setDetail(volGfx.bounce);
+  volumeLayer.vivid = state.basemap === 'photo';
   const radarOn = radarInView();
   if (radarOn !== clouds.radar) {
     clouds.radar = plants.radar = radarOn;
@@ -4228,6 +4297,10 @@ function stampLegend(): StampLegend | null {
   const n = scale.stops.length - 1;
   return { stops: scale.stops.map(([, c], i) => [i / n, c]), ...strip(scale.ticks, (v) => legendPos(scale, v), scale.units, key === 'reflectivity') };
 }
+
+// Their logos go in the videos too, with the credits the map shows
+const logoOf = (src: string, width: number, height: number) => ({ image: Object.assign(new Image(), { src }), width, height });
+const LOGOS = { google: logoOf('./google-maps-logo.svg', 105, 22), mapbox: logoOf('./mapbox-logo.svg', 88, 23) };
 
 const renderHost: RenderHost = {
   map,
@@ -4308,6 +4381,15 @@ const renderHost: RenderHost = {
       warnings: warningHistory.kinds(),
     };
   },
+  google: () => state.basemap === 'photo',
+  credits() {
+    const google = state.basemap === 'photo';
+    const map = document.querySelector('.maplibregl-ctrl-attrib-inner')?.textContent?.replace(/\s*Improve this map\s*/g, ' ').trim();
+    return {
+      logo: google ? LOGOS.google : fromMapbox && state.basemap === 'satellite' ? LOGOS.mapbox : undefined,
+      text: [google ? googleCredits : '', map].filter(Boolean).join(' | '),
+    };
+  },
   async warnings(on) {
     if (!on) return warningHistory.remove();
     const f = allFrames();
@@ -4320,15 +4402,24 @@ const renderHost: RenderHost = {
   baseKm: () => vol.th.mix,
 };
 
-function renderVideo() {
-  if (state.basemap === 'photo') {
-    // (Google allows no videos of its map, bar short adverts)
+// Google allows no videos of its map bar short adverts, and none as a feature for an app's
+// users: promo clips are only for the desktop app and this computer, not the website.
+const canPromo = location.protocol === 'app:' || /^(localhost|127\.0\.0\.1)$/.test(location.hostname);
+function renderOnSatellite() {
+  map.once('style.load', () => setTimeout(renderVideo, 300));
+  pickBasemap('satellite');
+}
+async function renderVideo() {
+  if (state.basemap === 'photo' && !canPromo) {
     toast("Google's map can't be in videos: this one will use Satellite");
-    map.once('style.load', () => setTimeout(renderVideo, 300));
-    pickBasemap('satellite');
-    return;
+    return renderOnSatellite();
   }
   if (state.none || allFrames().length < 2) return toast('Pick a product with a few frames on the timeline first');
+  try {
+    await Promise.all(Object.values(LOGOS).map((l) => l.image.decode()));
+  } catch {
+    return toast("Couldn't load the map's logos, which have to be in the video");
+  }
   const cloudsOn = vol.on && vol.field === 'mix';
   // ray tracing: the clouds product, on a graphics card that's up to it
   const gl = map.getCanvas().getContext('webgl2')!;
@@ -4343,6 +4434,7 @@ function renderVideo() {
     volume: vol.on,
     time: f.time,
     rayTracing,
+    promo: state.basemap === 'photo' ? renderOnSatellite : null,
   });
 }
 $('btn-render').addEventListener('click', () => {

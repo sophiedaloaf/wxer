@@ -6,7 +6,7 @@ import { mp4, webm, type Sample } from './mux.ts';
 import { sleep } from './wait.ts';
 import type { GifRequest } from './gif.worker.ts';
 import { CloudTracer } from '../render/CloudTracer.ts';
-import { drawStamp, type Stamp } from './stamp.ts';
+import { drawStamp, type Credits, type Stamp } from './stamp.ts';
 import type { VolumeLayer } from '../render/VolumeLayer.ts';
 import type { VolumePlayer } from '../level2/player.ts';
 
@@ -33,7 +33,11 @@ export interface RenderOptions {
   cpu: number;
   /** ray-traced clouds: samples per pixel (0: the usual ones) */
   samples: number;
+  /** a promo clip: the only video Google allows of its map (PROMO_SECONDS at most, marked as one) */
+  promo: boolean;
 }
+/** https://developers.google.com/maps/documentation/tile/policies */
+export const PROMO_SECONDS = 30;
 
 /** what the app does for a render (src/main.ts) */
 export interface RenderHost {
@@ -53,6 +57,10 @@ export interface RenderHost {
   loaded(): boolean;
   /** what to write on the frame shown last */
   stamp(time: number, want: RenderOptions['stamp']): Stamp;
+  /** the map on screen is Google's */
+  google(): boolean;
+  /** whose map it is, as it stands */
+  credits(): Credits;
   /** put the warnings of the timeline's hours on the map, or take them off */
   warnings(on: boolean): Promise<void>;
   density(): number;
@@ -254,8 +262,13 @@ function unsize(map: MlMap, ratio: number) {
   map.resize();
 }
 
+const stampOf = (host: RenderHost, o: Pick<RenderOptions, 'stamp' | 'promo'>, time: number): Stamp => ({
+  ...host.stamp(time, o.stamp),
+  credits: { ...host.credits(), notice: o.promo ? 'For promotional purposes only' : undefined },
+});
+
 /** The shot as it's framed, without a render: what's on the map now, minus the overlays. */
-export function still(host: RenderHost, o: Pick<RenderOptions, 'view' | 'labels' | 'stamp'>, time: number, canvas: HTMLCanvasElement) {
+export function still(host: RenderHost, o: Pick<RenderOptions, 'view' | 'labels' | 'stamp' | 'promo'>, time: number, canvas: HTMLCanvasElement) {
   const { map } = host;
   const { view, labels } = o;
   const ratio = map.getPixelRatio();
@@ -270,7 +283,7 @@ export function still(host: RenderHost, o: Pick<RenderOptions, 'view' | 'labels'
     size(map, view, canvas.width, canvas.height);
     map.redraw();
     ctx.drawImage(map.getCanvas(), 0, 0);
-    drawStamp(ctx, canvas.width, canvas.height, host.stamp(time, o.stamp));
+    drawStamp(ctx, canvas.width, canvas.height, stampOf(host, o, time));
   } finally {
     unsize(map, ratio);
     host.end();
@@ -281,7 +294,10 @@ export async function renderTimeline(host: RenderHost, o: RenderOptions, canvas:
   const { map, volume, player } = host;
   const check = () => {
     if (signal.aborted) throw new Cancelled();
+    if (host.google() && !o.promo) throw new Error('Google’s map can only be in promo clips');
   };
+  check();
+  if (o.promo) o = { ...o, seconds: Math.min(o.seconds, PROMO_SECONDS - o.hold) };
   canvas.width = o.width;
   canvas.height = o.height;
   const ctx = canvas.getContext('2d', { alpha: false, willReadFrequently: o.encoding === 'gif' })!;
@@ -397,7 +413,7 @@ export async function renderTimeline(host: RenderHost, o: RenderOptions, canvas:
       // (straight after the draw: the map's canvas doesn't keep its picture)
       ctx.fillRect(0, 0, o.width, o.height);
       ctx.drawImage(map.getCanvas(), 0, 0);
-      drawStamp(ctx, o.width, o.height, host.stamp(time, o.stamp));
+      drawStamp(ctx, o.width, o.height, stampOf(host, o, time));
       await sink.add(canvas, count);
       k += count;
       onProgress({ frame: k, total, part: 0, took: (performance.now() - began) / 1000 });

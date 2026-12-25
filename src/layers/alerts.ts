@@ -1,7 +1,7 @@
 // Active NWS warnings with polygons (storm-based warnings) from api.weather.gov.
 import * as maplibregl from 'maplibre-gl';
 import { type Map as MlMap, type GeoJSONSource } from 'maplibre-gl';
-import { readWarning, showWarning, type WarningText } from '../ui/warningText.ts';
+import { readProduct, readWarning, showWarning, type WarningText } from '../ui/warningText.ts';
 
 export const COLORS: Record<string, string> = {
   'Tornado Warning': '#ff1f3d',
@@ -64,6 +64,9 @@ export function clearOfPanels(map: MlMap, popup: HTMLElement): void {
 export class AlertsLayer {
   private map: MlMap;
   private data: GeoJSON.FeatureCollection = { type: 'FeatureCollection', features: [] };
+  private live: GeoJSON.Feature[] = [];
+  /** the archive's, shown in place of today's (null: today's) */
+  private past: GeoJSON.Feature[] | null = null;
   /** each warning's full text by id, kept out of the map source (it would be tiled) */
   private texts = new Map<string, WarningText>();
   private timer?: number;
@@ -193,9 +196,10 @@ export class AlertsLayer {
       e.preventDefault(); // (so what's drawn under it doesn't open a popup too)
       const p = f.properties as Record<string, string>;
       // (looked up now: a refresh may drop the warning while its popup is open)
-      const text = this.texts.get(p.id);
+      let text = this.texts.get(p.id);
       const esc = (s: string) => s.replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`);
-      const facts = (text?.facts ?? []).map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join('');
+      const list = () => (text?.facts ?? []).map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join('');
+      const facts = list();
       const html = `<div class="popup"><div class="popup-title" style="--c:${p.color}">${p.event}</div>
         <div class="popup-sub">${p.sender ?? ''}</div>
         ${facts ? `<dl class="popup-facts">${facts}</dl>` : `<div class="popup-body">${esc(p.headline ?? '')}</div>`}
@@ -203,8 +207,24 @@ export class AlertsLayer {
         <button type="button" class="traffic-follow">Read full warning</button></div>`;
       const pop = new maplibregl.Popup({ closeButton: true, maxWidth: '320px', className: 'wx-popup', anchor: 'bottom' }).setLngLat(e.lngLat).setHTML(html).addTo(map);
       const btn = pop.getElement().querySelector<HTMLButtonElement>('.traffic-follow')!;
-      if (text) btn.onclick = () => showWarning(text);
-      else btn.remove();
+      btn.onclick = () => text && showWarning(text);
+      if (!text && p.tag) {
+        // from the archive: its text is fetched when it's asked for
+        btn.disabled = true;
+        readProduct(p)
+          .then((w) => {
+            text = w;
+            btn.disabled = false;
+            const body = pop.getElement()?.querySelector('.popup-body');
+            if (!body || !w.facts.length) return;
+            const dl = document.createElement('dl');
+            dl.className = 'popup-facts';
+            dl.innerHTML = list();
+            body.replaceWith(dl);
+            clearOfPanels(map, pop.getElement());
+          })
+          .catch(() => btn.remove());
+      } else if (!text) btn.remove();
       clearOfPanels(map, pop.getElement());
     });
     map.on('mouseenter', FILLS, () => (map.getCanvas().style.cursor = 'pointer'));
@@ -246,14 +266,26 @@ export class AlertsLayer {
         })
         // draw the most significant on top
         .sort((a, b) => a.properties.level - b.properties.level);
-      this.data = { type: 'FeatureCollection', features };
       this.texts = texts;
-      this.boxes = features.map((f) => bbox(f.geometry));
-      (this.map.getSource(ALERT_SOURCE) as GeoJSONSource | undefined)?.setData(this.data);
-      this.onUpdate?.(features.length, features.filter((f) => f.properties.level >= 1).length);
+      this.live = features;
+      if (!this.past) this.put(features);
     } catch {
       /* network hiccup: keep last data */
     }
+  }
+
+  /** the archive: those in force at the time shown, in place of today's (null: back to today's) */
+  setPast(list: GeoJSON.Feature[] | null) {
+    const was = this.past;
+    this.past = list;
+    if (list ? !was || list.length !== was.length || list.some((f, i) => f !== was[i]) : was) this.put(list ?? this.live);
+  }
+
+  private put(features: GeoJSON.Feature[]) {
+    this.data = { type: 'FeatureCollection', features };
+    this.boxes = features.map((f) => bbox(f.geometry));
+    (this.map.getSource(ALERT_SOURCE) as GeoJSONSource | undefined)?.setData(this.data);
+    this.onUpdate?.(features.length, features.filter((f) => f.properties!.level >= 1).length);
   }
 
   setVisible(v: boolean): void {

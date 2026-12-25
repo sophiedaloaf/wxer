@@ -2,7 +2,7 @@
 // the finished file. The work is in src/export/render.ts.
 
 import { loadGraphs } from './loadGraphs.ts';
-import { Cancelled, encoderFor, renderTimeline, still, type Encoding, type RenderHost, type RenderOptions } from '../export/render.ts';
+import { Cancelled, encoderFor, PROMO_SECONDS, renderTimeline, still, type Encoding, type RenderHost, type RenderOptions } from '../export/render.ts';
 
 export interface RenderInfo {
   /** what the file is called */
@@ -15,6 +15,8 @@ export interface RenderInfo {
   time: number;
   /** ray-traced clouds: '' can, a reason why not, or null: not the clouds, so not offered */
   rayTracing: string | null;
+  /** Google's map is on, so it's a promo clip: a short video marked as one. Called to render on Satellite instead */
+  promo: (() => void) | null;
 }
 
 const VIDEO: [Exclude<Encoding, 'gif'>, string][] = [
@@ -54,19 +56,25 @@ export function openRenderDialog(host: RenderHost, info: RenderInfo) {
   // a volume glides through its hour; anything else steps, six frames a second
   let seconds = info.volume ? 12 : Math.min(30, Math.max(3, Math.round(count / 6)));
 
+  const HOLD = 1.5;
+  const longest = () => (info.promo ? Math.floor(PROMO_SECONDS - (settings.hold ? HOLD : 0)) : 60);
+  const isGif = () => settings.type === 'gif' && !info.promo;
+  const title = info.promo ? 'Render promo clip' : 'Render timeline';
+
   const el = document.createElement('dialog');
   el.className = 'render-dialog';
-  el.setAttribute('aria-label', 'Render timeline');
+  el.setAttribute('aria-label', title);
   const seg = (name: string, items: [string, string][]) => `<div class="mini-seg" data-seg="${name}">${items.map(([v, t]) => `<button type="button" data-v="${v}">${t}</button>`).join('')}</div>`;
   const pick = (name: string, label: string) => `<label class="row" data-row="${name}"><span class="label">${label}</span><select data-pick="${name}"></select></label>`;
   const check = (name: string, label: string) => `<label class="row check" data-row="${name}"><span class="label">${label}</span><input type="checkbox" data-check="${name}" /><span class="sw"></span></label>`;
   el.innerHTML = `
     <div class="rd-stage"><canvas></canvas><video controls loop playsinline hidden></video><img alt="The finished GIF" hidden /></div>
     <div class="rd-side">
-      <div class="rd-head"><h2>Render timeline</h2><button type="button" class="warn-close" aria-label="Close">×</button></div>
+      <div class="rd-head"><h2>${title}</h2><button type="button" class="warn-close" aria-label="Close">×</button></div>
       <div class="rd-form">
+        ${info.promo ? `<p class="rd-note">Google only allows its map in short clips that show what an app can do. This one is ${PROMO_SECONDS} seconds at most, with Google’s credits and “For promotional purposes only” in the picture. It can’t be sold. <button type="button" class="rd-link" data-satellite>Use Satellite for any other video</button></p>` : ''}
         ${info.clouds ? '<p class="rd-note">The clouds are heavy to draw: this can take several minutes. You can keep using other apps meanwhile.</p>' : ''}
-        <div class="row"><span class="label">Save as</span>${seg('type', [['video', 'Video'], ['gif', 'GIF']])}</div>
+        ${info.promo ? '' : `<div class="row"><span class="label">Save as</span>${seg('type', [['video', 'Video'], ['gif', 'GIF']])}</div>`}
         ${pick('codec', 'Encoding')}
         ${pick('shape', 'Shape')}
         ${pick('size', 'Resolution')}
@@ -120,25 +128,26 @@ export function openRenderDialog(host: RenderHost, info: RenderInfo) {
     const a = SHAPES[settings.shape]?.[1] || W / H;
     const view: [number, number] = a >= W / H ? [Math.round(H * a), H] : [W, Math.round(W / a)];
     // (the resolution is the short side, as video sizes go; encoders want even numbers)
-    const short = settings.type === 'gif' ? settings.gifSize : settings.size;
+    const short = isGif() ? settings.gifSize : settings.size;
     const k = Math.min(1, MAX_SIDE / (short * Math.max(a, 1 / a)));
     const even = (v: number) => Math.round((v * k) / 2) * 2;
     return { view, width: even(a >= 1 ? short * a : short), height: even(a >= 1 ? short : short / a) };
   };
   const options = (): RenderOptions => {
-    const gif = settings.type === 'gif';
+    const gif = isGif();
     return {
       ...frame(),
       encoding: gif ? 'gif' : settings.codec,
       fps: gif ? settings.gifFps : settings.fps,
       seconds,
-      hold: settings.hold ? 1.5 : 0,
+      hold: settings.hold ? HOLD : 0,
       bpp: settings.quality,
       labels: settings.labels,
       stamp: { time: settings.time, place: settings.place, legend: settings.legend },
       warnings: settings.warnings,
       cpu: settings.cpu === 'all' ? CORES : 2,
       samples: info.rayTracing === '' && settings.ray ? settings.samples : 0,
+      promo: !!info.promo,
     };
   };
 
@@ -150,7 +159,7 @@ export function openRenderDialog(host: RenderHost, info: RenderInfo) {
   let probe = 0;
   const canEncode = new Map<string, boolean>();
   const sync = () => {
-    const gif = settings.type === 'gif';
+    const gif = isGif();
     for (const b of el.querySelectorAll<HTMLButtonElement>('[data-seg] button')) b.classList.toggle('active', b.dataset.v === settings.type);
     for (const r of ['codec', 'quality']) q(`[data-row="${r}"]`).hidden = gif;
     fill('codec', VIDEO.map(([v, t]) => [v, canEncode.get(v) === false ? `${t} — not on this computer` : t, canEncode.get(v) === false]), settings.codec);
@@ -159,6 +168,8 @@ export function openRenderDialog(host: RenderHost, info: RenderInfo) {
     fill('fps', (gif ? [10, 20, 25] : [24, 30, 60]).map((v) => [v, `${v} fps`]), gif ? settings.gifFps : settings.fps);
     fill('quality', [[0.08, 'Standard'], [0.16, 'High'], [0.3, 'Best']], settings.quality);
     const len = q<HTMLInputElement>('[data-length]');
+    len.max = String(longest());
+    seconds = Math.min(seconds, longest());
     len.value = String(seconds);
     (len.nextElementSibling as HTMLOutputElement).value = `${seconds} s`;
     for (const c of el.querySelectorAll<HTMLInputElement>('[data-check]')) c.checked = !!settings[c.dataset.check as keyof Settings];
@@ -276,7 +287,7 @@ export function openRenderDialog(host: RenderHost, info: RenderInfo) {
       done.replaceChildren(
         p(`${r.ext === 'gif' ? 'GIF' : 'Video'} ready: ${o.width} × ${o.height}, ${bytes(r.blob.size)}, rendered in ${time((performance.now() - t0) / 1000)}.`),
         ...(r.missed ? [p(`${r.missed} of its frames may be missing some map or radar tiles, which didn’t load in time.`)] : []),
-        p('If you share it, credit the map’s sources (the ⓘ at the bottom right of the map): the picture has no credits on it.'),
+        p('The map’s credits are in the picture: leave them in if you share it.'),
       );
     } catch (e) {
       if (!(e instanceof Cancelled)) {
@@ -317,6 +328,10 @@ export function openRenderDialog(host: RenderHost, info: RenderInfo) {
   addEventListener('resize', preview);
 
   q('.warn-close').addEventListener('click', close);
+  el.querySelector('[data-satellite]')?.addEventListener('click', () => {
+    close();
+    info.promo?.();
+  });
   go.addEventListener('click', () => {
     if (abort) abort.abort();
     else if (url) {
@@ -339,7 +354,7 @@ export function openRenderDialog(host: RenderHost, info: RenderInfo) {
   });
   form.addEventListener('input', (e) => {
     const t = e.target as HTMLInputElement | HTMLSelectElement;
-    const gif = settings.type === 'gif';
+    const gif = isGif();
     if (t.dataset.length !== undefined) seconds = +t.value;
     else if (t.dataset.check) (settings as Record<string, unknown>)[t.dataset.check] = (t as HTMLInputElement).checked;
     else if (t.dataset.pick) {
