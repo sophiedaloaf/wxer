@@ -2479,7 +2479,39 @@ body.clean #btn-help {
   -webkit-backdrop-filter: var(--glass-blur);
   backdrop-filter: var(--glass-blur);
 }
+.mapbox-logo {
+  display: block;
+  width: 88px;
+  height: 23px;
+  background: url('/mapbox-logo.svg') no-repeat;
+}
+.mapbox-logo[hidden] {
+  display: none;
+}
+.google-credit {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 5px;
+  font-size: 10px;
+  line-height: 1.3;
+  color: #fff;
+  text-align: right;
+  text-shadow: 0 0 3px #000, 0 0 2px #000;
+}
+.google-credit[hidden] {
+  display: none;
+}
+.google-credit img {
+  height: 18px;
+  margin: 10px 10px 0;
+}
 /* (they wrap rather than run under the player) */
+@media (min-width: 1181px) {
+  .google-credit {
+    max-width: calc(50vw - 410px);
+  }
+}
 @media (min-width: 1181px) {
   .maplibregl-ctrl-attrib.maplibregl-compact {
     max-width: calc(50vw - 410px);
@@ -3787,17 +3819,19 @@ html.desktop.win-blur .tbar-ctl button:not(:hover) {
   color: var(--muted);
 }
 
-/* five graphics tiers share the row with their label */
 /* (six choices: a line of their own) */
-#gfx-row {
+#gfx-row,
+#basemap-row {
   flex-wrap: wrap;
   height: auto;
   row-gap: 6px;
 }
-#gfx-seg {
+#gfx-seg,
+#basemap-seg {
   width: 100%;
 }
-#gfx-seg button {
+#gfx-seg button,
+#basemap-seg button {
   flex: 1 1 auto;
   padding: 0 4px;
 }

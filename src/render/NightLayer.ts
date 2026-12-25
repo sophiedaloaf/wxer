@@ -46,6 +46,17 @@ uniform vec2 u_px;           // one screen pixel in uv
 uniform float u_stretch;     // screen pixels per Black Marble pixel (> 1: stretched past its zoom 8)
 out vec4 frag;
 ${GLSL_SEA}
+float h2(vec2 p) {
+  uvec2 q = uvec2(ivec2(p) + 100000) * uvec2(1597334673u, 3812015801u);
+  uint n = (q.x ^ q.y) * 1597334673u;
+  return float((n ^ (n >> 16)) & 0xffffffu) / 16777215.0;
+}
+/** smooth from one spot to the next, 0…1 */
+float quarter(vec2 p) {
+  vec2 i = floor(p), f = p - i;
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(h2(i), h2(i + vec2(1.0, 0.0)), f.x), mix(h2(i + vec2(0.0, 1.0)), h2(i + 1.0), f.x), f.y);
+}
 
 void main() {
   vec2 ndc = v_uv * 2.0 - 1.0;
@@ -118,8 +129,15 @@ void main() {
   float built = smoothstep(0.16, 0.42, lb) * (1.0 - smoothstep(0.05, 0.16, chroma));
   float detailK = smoothstep(3.0, 12.0, u_stretch);
   float urban = smoothstep(0.04, 0.35, ll);
-  vec3 sodium = vec3(1.0, 0.72, 0.42), led = vec3(1.0, 0.92, 0.8);
-  vec3 streets = mix(sodium, led, 0.35) * road * (0.15 + 1.6 * urban);
+  // (what lamps they have goes by the quarter, and within it street by street: old orange
+  // sodium, amber, warm and cold white, here and there mercury's green)
+  vec2 g = vec2(mx, my) * 40075.0;
+  float was = quarter(g / 1.1) + (quarter(g / 0.24 + 40.0) - 0.5) * 0.7 - 0.12 * smoothstep(0.5, 0.9, road);
+  vec3 lamp = mix(vec3(1.0, 0.5, 0.16), vec3(1.0, 0.72, 0.4), smoothstep(0.22, 0.42, was));
+  lamp = mix(lamp, vec3(1.0, 0.92, 0.8), smoothstep(0.46, 0.6, was));
+  lamp = mix(lamp, vec3(0.74, 0.88, 1.0), smoothstep(0.66, 0.84, was));
+  lamp = mix(lamp, vec3(0.6, 1.0, 0.78), smoothstep(0.78, 0.86, quarter(g / 0.3 + 90.0)) * 0.8);
+  vec3 streets = lamp * road * (0.15 + 1.6 * urban);
   vec3 close = streets + city * (0.025 + 0.12 * built);
   city = mix(city, close, detailK);
   // roll off instead of clipping: city centres stay warm, not flat white

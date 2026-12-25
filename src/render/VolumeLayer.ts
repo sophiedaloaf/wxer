@@ -38,7 +38,7 @@ in vec2 a_pos;
 out vec2 v_uv;
 void main() { v_uv = a_pos * 0.5 + 0.5; gl_Position = vec4(a_pos, 0.0, 1.0); }`;
 
-const COMPOSITE_FS = `#version 300 es
+const COMPOSITE_FS = (stands: string) => `#version 300 es
 precision highp float;
 in vec2 v_uv;
 uniform sampler2D u_tex;
@@ -46,7 +46,61 @@ uniform float u_opacity;
 uniform int u_smooth;  // clouds: enlarge with a cubic B-spline, not bilinear (no steps or grain)
 uniform sampler2D u_gi;   // light bounced off the things around (Ultra)
 uniform int u_bounce;     // 1: add it to the clouds; 2: draw what it adds to the map under them
+uniform int u_deep;       // hills and buildings hide what's behind them
+uniform sampler2D u_dist; // distance along the ray × opacity, opacity
+uniform mat4 u_P, u_invP;
+uniform vec2 u_range;     // the depth range MapLibre gave this layer
+uniform vec2 u_far;       // Google's cities: their far depths are squeezed (PhotoTiles' squeeze)
+uniform sampler2D u_shade0, u_shade1; // sunlight reaching the ground
+uniform vec4 u_shadeAt;   // their radii (km), how much of the second, how strong
+uniform float u_floor;    // the ground's height (km)
+uniform int u_hid;        // 1: where something hides the cloud, the shade it stands in (as in the middle of the view)
 out vec4 frag;
+${stands}
+void rayHere(vec2 uv, out vec3 ro, out vec3 rd) {
+  vec4 n4 = u_invP * vec4(uv * 2.0 - 1.0, -1.0, 1.0), f4 = u_invP * vec4(uv * 2.0 - 1.0, 1.0, 1.0);
+  ro = n4.xyz / n4.w;
+  rd = normalize((f4.xyz * n4.w - n4.xyz * f4.w) * sign(n4.w));
+}
+float shadeOn(vec2 p) {
+  float lit = mix(texture(u_shade0, p / (2.0 * u_shadeAt.x) + 0.5).r, texture(u_shade1, p / (2.0 * u_shadeAt.y) + 0.5).r, u_shadeAt.z);
+  return (1.0 - lit) * u_shadeAt.w * (1.0 - smoothstep(0.85, 1.0, length(p) / u_shadeAt.x));
+}
+/** the cloud 'c' as buildings leave it: only what's in front of them, and its shade on them */
+vec4 among(vec4 c, out bool any_) {
+  vec2 px = fwidth(v_uv) * 0.3;
+  vec3 ro, rd;
+  rayHere(v_uv, ro, rd);
+  vec2 d = texture(u_dist, v_uv).xy;
+  float far = d.y > 0.02 ? d.x / d.y : 1e4;
+  vec4 sum = vec4(0.0);
+  any_ = false;
+  for (int i = 0; i < 5; i++) {
+    vec2 uv = clamp(v_uv + (i == 0 ? vec2(0.0) : vec2(i < 3 ? 1.0 : -1.0, (i & 1) == 0 ? 1.0 : -1.0) * px), 0.0, 0.9999);
+    float z = standsZ(uv), w = i == 0 ? 2.0 : 1.0;
+    if (z > 1.5) { sum += c * w; continue; }
+    any_ = true;
+    vec4 q = u_invP * vec4(uv * 2.0 - 1.0, z, 1.0);
+    vec3 p = q.xyz / q.w;
+    vec4 f = c * smoothstep(0.75, 1.3, length(p - ro) / far);
+    float sh = shadeOn(p.xy);
+    sum += (f + (1.0 - f.a) * sh * vec4(0.0, 0.006, 0.02, 1.0)) * w;
+  }
+  return sum / 6.0;
+}
+/** the depth of the cloud here (what's only its shadow on the ground lies on everything) */
+float depthHere() {
+  vec2 px = 1.0 / vec2(textureSize(u_dist, 0)), d = vec2(0.0);
+  for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) d += texture(u_dist, v_uv + vec2(x, y) * px).xy;
+  if (d.y < 0.02) return u_range.x;
+  vec3 ro, rd;
+  rayHere(v_uv, ro, rd);
+  if (rd.z < 0.0 && d.x / d.y > 0.8 * (u_floor - ro.z) / rd.z) return u_range.x;
+  vec4 q = u_P * vec4(ro + rd * (d.x / d.y), 1.0);
+  float z = q.z / q.w;
+  if (u_far.y > 0.0 && z > u_far.x) { float u = z - u_far.x; z = u_far.x + u * (1.0 - u_far.x) / (u_far.y + u); }
+  return mix(u_range.x, u_range.y, clamp(z * 0.5 + 0.5, 0.0, 0.99999));
+}
 vec4 spline(vec2 uv) {
   vec2 size = vec2(textureSize(u_tex, 0));
   vec2 x = uv * size - 0.5, i = floor(x), f = x - i;
@@ -59,6 +113,7 @@ vec4 spline(vec2 uv) {
          (texture(u_tex, vec2(lo.x, hi.y)) * a.x + texture(u_tex, hi) * b.x) * b.y;
 }
 void main() {
+  gl_FragDepth = u_deep == 1 ? depthHere() : 0.0;
   frag = u_smooth == 1 ? spline(v_uv) : texture(u_tex, v_uv);
   if (u_bounce > 0) {
     vec3 gi = texture(u_gi, v_uv).rgb;
@@ -70,6 +125,17 @@ void main() {
     float lum = dot(frag.rgb, vec3(0.2126, 0.7152, 0.0722)) / max(frag.a, 1e-3);
     float cloud = smoothstep(0.12, 0.3, lum);  // (not on the shadows they cast)
     frag.rgb += gi * frag.a * cloud * 0.4 * max(1.0 - lum, 0.0);
+  }
+  if (u_deep == 1) {
+    bool some;
+    frag = among(frag, some);
+    if (some) gl_FragDepth = u_range.x;
+    if (u_hid == 1) {
+      vec3 ro, rd;
+      rayHere(vec2(0.5), ro, rd);
+      if (some || rd.z > -1e-3) discard;
+      frag = shadeOn((ro + rd * (u_floor - ro.z) / rd.z).xy) * vec4(0.0, 0.006, 0.02, 1.0);
+    }
   }
   frag *= u_opacity;
 }`;
@@ -832,7 +898,7 @@ void main() {
 // clouds in view, at their full detail. What it can't find there (off the edge of the
 // screen, or behind something) is marched through the cloud volume instead, more simply.
 const SSR_MAIN = `
-uniform sampler2D u_surf;    // the water in view (OceanLayer's surface)
+uniform sampler2D u_surf;    // the water in view (WaterLayer's surface)
 uniform sampler2D u_solid;   // buildings standing in front of it
 uniform int u_hasSolid;
 ${SCREEN}
@@ -1115,6 +1181,10 @@ export class VolumeLayer implements CustomLayerInterface {
   detail: VolumeDetail = 0;
   /** Ultra: reflections of the clouds in water, and light bounced between clouds and ground */
   bounce = false;
+  /** how far off the building at a pixel is, and what sets that up (SceneLight's GLSL_STANDS) */
+  stands: { glsl: string; set: (g: WebGL2RenderingContext, L: (n: string) => WebGLUniformLocation | null, unit: number) => void } | null = null;
+  /** how the far depths of what's drawn are squeezed (Google's cities; else 0, 0) */
+  far: () => readonly [number, number] = () => [0, 0];
   /** the water in view and what stands in front of it, for the reflections */
   water: () => { water?: WebGLTexture; solid?: WebGLTexture } = () => ({});
   /** the clouds' fine detail rides along by this much, km */
@@ -1138,7 +1208,7 @@ export class VolumeLayer implements CustomLayerInterface {
     this.histFloat = !!(g.getExtension('EXT_color_buffer_float') ?? g.getExtension('EXT_color_buffer_half_float'));
     this.resolve = compile(g, QUAD_VS, RESOLVE_FS);
     for (const n of ['u_cur', 'u_hist', 'u_dist', 'u_shift', 'u_mix', 'u_moved', 'u_loose', 'u_invP', 'u_prevP']) this.rloc[n] = g.getUniformLocation(this.resolve, n);
-    this.comp = compile(g, QUAD_VS, COMPOSITE_FS);
+    this.comp = compile(g, QUAD_VS, COMPOSITE_FS(this.stands?.glsl ?? 'float standsZ(vec2 uv) { return 2.0; }'));
     for (const n of ['u_tex', 'u_opacity', 'u_smooth', 'u_gi', 'u_bounce']) this.cloc[n] = g.getUniformLocation(this.comp, n);
     this.quad = g.createBuffer()!;
     this.vao = g.createVertexArray()!;
@@ -1615,7 +1685,7 @@ export class VolumeLayer implements CustomLayerInterface {
       this.composite(g, prevFb, vp, this.mirrorLight!.t[0].tex, false);
     }
     if (lit && this.giLight) this.composite(g, prevFb, vp, this.shown!, cart, 2);
-    this.composite(g, prevFb, vp, this.shown!, cart, lit && this.giLight ? 1 : 0);
+    this.composite(g, prevFb, vp, this.shown!, cart, lit && this.giLight ? 1 : 0, cart && this.distTex ? { P, inv, src: slots.map((s) => s.src as CartSource) } : null);
     if (cart && this.boltVerts && this.bolts) this.drawBolts(g, P, vp);
     g.bindVertexArray(null);
     g.activeTexture(g.TEXTURE0);
@@ -1627,10 +1697,13 @@ export class VolumeLayer implements CustomLayerInterface {
    * skip the march but not on frames that run it made the picture alternate, e.g. a
    * flickering horizon while clouds animate.
    */
-  private composite(g: WebGL2RenderingContext, fb: WebGLFramebuffer | null, vp: Int32Array, tex: WebGLTexture, smooth: boolean, bounce = 0) {
+  private composite(g: WebGL2RenderingContext, fb: WebGLFramebuffer | null, vp: Int32Array, tex: WebGLTexture, smooth: boolean, bounce = 0, deep: { P: Float64Array; inv: Float64Array; src: CartSource[] } | null = null) {
     g.bindFramebuffer(g.FRAMEBUFFER, fb);
     g.viewport(vp[0], vp[1], vp[2], vp[3]);
-    g.disable(g.DEPTH_TEST);
+    if (deep) {
+      g.enable(g.DEPTH_TEST);
+      g.depthFunc(g.LEQUAL);
+    } else g.disable(g.DEPTH_TEST);
     g.disable(g.STENCIL_TEST);
     g.disable(g.CULL_FACE);
     g.disable(g.SCISSOR_TEST);
@@ -1647,13 +1720,44 @@ export class VolumeLayer implements CustomLayerInterface {
     g.bindTexture(g.TEXTURE_2D, bounce ? this.giLight!.t[0].tex : null);
     g.activeTexture(g.TEXTURE0);
     g.uniform1f(this.cloc.u_opacity, this.opacity);
+    const at = (n: string) => g.getUniformLocation(this.comp!, n);
+    g.uniform1i(at('u_deep'), deep ? 1 : 0);
+    g.uniform1i(at('u_dist'), 2);
+    if (deep) {
+      const range = g.getParameter(g.DEPTH_RANGE) as Float32Array, far = this.far();
+      g.activeTexture(g.TEXTURE2);
+      g.bindTexture(g.TEXTURE_2D, this.distTex!);
+      g.activeTexture(g.TEXTURE0);
+      g.uniformMatrix4fv(at('u_P'), false, new Float32Array(deep.P));
+      g.uniformMatrix4fv(at('u_invP'), false, new Float32Array(deep.inv));
+      g.uniform2f(at('u_range'), range[0], range[1]);
+      g.uniform2f(at('u_far'), far[0], far[1]);
+      const a = deep.src[0], b = deep.src[1] ?? a;
+      [this.shadowTex(a), this.shadowTex(b)].forEach((t, i) => {
+        g.activeTexture(g.TEXTURE3 + i);
+        g.bindTexture(g.TEXTURE_2D, t);
+        g.uniform1i(at(`u_shade${i}`), 3 + i);
+      });
+      g.uniform4f(at('u_shadeAt'), a.rKm, b.rKm, Math.min(1, this.w), this.shadows ? 0.6 * (1 - (a.night ?? 0)) : 0);
+      g.uniform1f(at('u_floor'), this.groundKm(a));
+      this.stands?.set(g, at, 5);
+      g.useProgram(this.comp!);
+    }
     g.enable(g.BLEND);
     // (light on the map: as much of it as the map's own colour sends back)
     if (bounce === 2) g.blendFunc(g.DST_COLOR, g.ONE);
     else g.blendFunc(g.ONE, g.ONE_MINUS_SRC_ALPHA);
     g.bindVertexArray(this.vao!);
+    g.uniform1i(at('u_hid'), 0);
     g.drawArrays(g.TRIANGLE_STRIP, 0, 4);
+    if (deep && this.shadows) {
+      g.uniform1i(at('u_hid'), 1);
+      g.depthFunc(g.GREATER);
+      g.drawArrays(g.TRIANGLE_STRIP, 0, 4);
+      g.depthFunc(g.LEQUAL);
+    }
     g.bindVertexArray(null);
+    g.disable(g.DEPTH_TEST);
     g.blendFunc(g.ONE, g.ONE_MINUS_SRC_ALPHA);
   }
 

@@ -184,10 +184,11 @@
                 <input type="range" id="dbz-hi" step="1" aria-label="Maximum dBZ" />
               </div>
             </div>
-            <div class="row">
+            <div class="row" id="basemap-row">
               <span class="label">Basemap</span>
               <div class="mini-seg" id="basemap-seg">
                 <button data-v="satellite" class="active">Satellite</button>
+                <button data-v="photo" title="Photoreal: real cities in 3D, from Google. Close up only">Photoreal</button>
                 <button data-v="gray">Gray</button>
                 <button data-v="dark">Dark</button>
                 <button data-v="light">Light</button>
@@ -447,7 +448,7 @@
         <div class="tl-clockrow">
           <span id="tl-clock">--:--</span>
           <span id="tl-date"></span>
-          <span id="tl-badge" class="badge">Observed</span>
+          <span id="tl-badge" class="badge fc" style="display: none"></span>
         </div>
         <div class="tl-sub">
           <span id="dock-label">Timeline</span>

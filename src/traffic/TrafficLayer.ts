@@ -14,10 +14,12 @@
 import type { CustomLayerInterface, CustomRenderMethodInput, GeoJSONSource, Map as MlMap } from 'maplibre-gl';
 import { GLSL_SPHERE, globeView, mul } from '../render/globe.ts';
 import { GLSL_PBR } from '../render/pbr.ts';
+import { GLSL_TRAFFIC_LIGHT, type Boxes, type SceneLight } from '../render/SceneLight.ts';
 import { sunPosition } from '../level2/prep.ts';
 import { M, MeshBuilder, type Mesh } from './mesh.ts';
 import { aircraftMesh, gearHeight, livery, specOf } from './aircraft.ts';
 import { carMesh, CARS } from './trains.ts';
+import { SkinStore } from './skins.ts';
 import { FlightFeed, poseAt, type AcPose, type Aircraft } from './flights.ts';
 import { AmtrakFeed, carPoses, dist, pointAt, type CarPose, type Path } from './amtrak.ts';
 
@@ -49,6 +51,9 @@ out vec3 v_col;
 out vec3 v_pos;
 flat out float v_mat;
 out vec2 v_uv;           // ground texture coordinates (m east, north)
+layout(location = 10) in vec2 a_st;  // where on its painted skin (below 0: not on it)
+out vec2 v_st;
+out vec3 v_w;            // metres from the model's middle
 ${GLSL_SPHERE}
 vec3 orient(vec3 p, vec3 r) {
   float ch = cos(r.x), sh = sin(r.x), cp = cos(r.y), sp = sin(r.y), cr = cos(r.z), sr = sin(r.z);
@@ -72,13 +77,16 @@ void main() {
   }
   vec3 w = orient(pos * a_scale, a_rot);      // metres east, north, up
   v_uv = pos.xy + u_tex.xy;
+  v_st = a_st;
+  v_w = w;
   v_n = orient(nrm, a_rot);
   v_mat = a_mat;
   v_col = m == 0 ? a_c0 : m == 1 ? a_c1 : m == 2 ? a_c2
         : m == 3 ? vec3(0.6, 0.62, 0.65) : m == 4 ? vec3(0.76, 0.78, 0.8) : m == 5 ? vec3(0.05, 0.06, 0.08)
         : m == 6 ? vec3(0.16, 0.17, 0.19) : m == 7 ? vec3(0.4, 0.38, 0.35) : m == 8 ? vec3(0.56, 0.55, 0.52)
         : m == 9 ? vec3(0.62, 0.6, 0.58) : m == 10 ? vec3(0.3, 0.22, 0.17) : m == 11 ? vec3(0.4, 0.35, 0.29)
-        : m == 16 ? vec3(0.2, 0.21, 0.23) : vec3(0.11, 0.115, 0.12);
+        : m == 16 ? vec3(0.2, 0.21, 0.23) : m == 17 ? vec3(0.27, 0.26, 0.25) : m == 18 ? vec3(0.5, 0.47, 0.44)
+        : m == 19 ? vec3(1.0, 0.96, 0.86) : m == 20 ? vec3(0.8, 0.06, 0.05) : vec3(0.11, 0.115, 0.12);
   vec3 off = a_off + u_shift + vec3(w.x, -w.y, w.z) * a_mpm;
   // Pulled toward the camera along its line of sight: the same place on screen, only
   // nearer in depth. MapLibre's terrain mesh is coarser than the elevation the track is
@@ -113,11 +121,20 @@ flat in float v_mat;
 in vec2 v_uv;
 uniform vec3 u_tex;
 uniform sampler2D u_ballast;
+in vec2 v_st;
+in vec3 v_w;
+uniform int u_skin;            // a train: its paint (src/traffic/trainPaint.ts)
+uniform sampler2D u_skinC;     // colour · how solid (0: glass, the colour is the room behind it)
+uniform sampler2D u_skinM;     // normal x, y · roughness · metalness
 uniform vec3 u_sun;      // toward the sun (east, north, up)
 uniform vec3 u_cam;      // the camera (flat frame)
 uniform float u_globe;
 out vec4 frag;
 ${GLSL_PBR}
+#ifdef TRACED
+uniform float u_mpm;
+//TRACE
+#endif
 /** the ballast: a photographed crushed stone (CC0, ambientCG Rocks006), laid over 3.2 m
  *  (stones about twice their real size, so they still read at the closest zoom), with a
  *  larger pattern of lighter and darker patches so its repeats don't line up */
@@ -132,6 +149,9 @@ vec3 ballastAt(vec2 uv) {
 void main() {
   // (sampled first, in uniform control flow: inside a branch the mip level is undefined)
   vec3 bal = ballastAt(v_uv), balE = ballastAt(v_uv * 0.5 + 0.31);
+  vec4 sc = texture(u_skinC, v_st), sm = texture(u_skinM, v_st);
+  vec3 px = dFdx(v_w), py = dFdy(v_w);
+  vec2 sx = dFdx(v_st), sy = dFdy(v_st);
   int m = int(v_mat + 0.5);
   // rotor and propeller discs: a screen-door blur you can see through
   if (m == 6 && mod(gl_FragCoord.x + gl_FragCoord.y, 3.0) < 1.5) discard;
@@ -169,20 +189,55 @@ void main() {
     if (u_tex.z > 0.0) mt.albedo = mix(balE, mt.albedo, 0.55) * vec3(0.95, 0.9, 0.8);
   }
   else if (m >= 12 && m < 16) { mt.metal = 0.7; mt.rough = 0.4; } // propellers
+  else if (m == 17) { mt.metal = 0.15; mt.rough = 0.72; }         // bogies: paint and brake dust
+  else if (m == 18) { mt.metal = 0.85; mt.rough = 0.42; }         // wheels
+  else if (m == 19 || m == 20) { mt.rough = 0.1; }                // lamps
   // (a little self light at night, so the models still read against a dark map)
   float night = 1.0 - smoothstep(-0.1, 0.06, u_sun.z);
   mt.emit = mt.albedo * 0.025 * night;
-  frag = vec4(pbrDisplay(pbrShade(mt, n, v, u_sun)), 1.0);
+  if (m == 19 || m == 20) mt.emit = mt.albedo * mix(0.5, 2.5, night);
+  if (u_skin == 1 && v_st.x >= 0.0) {
+    // the skin's bumps, in the frame its texture lies in on the surface
+    vec2 size = vec2(textureSize(u_skinC, 0));
+    vec3 a = cross(py, n), b = cross(n, px);
+    vec3 T = a * sx.x * size.x + b * sy.x * size.x, B = a * sx.y * size.y + b * sy.y * size.y;
+    float k = inversesqrt(max(max(dot(T, T), dot(B, B)), 1e-20));
+    vec2 d = sm.xy * (255.0 / 127.0) - (128.0 / 127.0);
+    n = normalize(n * sqrt(max(1.0 - dot(d, d), 0.05)) + (T * d.x + B * d.y) * k);
+    float glass = 1.0 - sc.a;
+    vec3 c = toLinear(sc.rgb);
+    mt.albedo = c * mix(1.0 + 0.25 * sm.w, 0.06, glass);
+    mt.rough = sm.z;
+    mt.metal = sm.w * (1.0 - glass);
+    mt.f0 = vec3(mix(0.045, 0.09, glass)); // (coach glass is tinted and coated)
+    mt.emit = c * (0.025 * night * (1.0 - glass) + glass * mix(0.05, 1.6, night));
+  }
+#ifdef TRACED
+  vec3 lit = pbrDisplay(tracedShade(mt, n, v, u_sun, vec3(v_pos.x, -v_pos.y, v_pos.z) / u_mpm));
+#else
+  vec3 lit = pbrDisplay(pbrShade(mt, n, v, u_sun));
+#endif
+  // (trains: graded as the buildings round them are, a little less colourful than life)
+  if (u_skin == 1) lit = mix(vec3(dot(lit, vec3(0.2126, 0.7152, 0.0722))), lit, 0.8);
+  frag = vec4(lit, 1.0);
 }`;
+
+// …and with its light traced through the scene around it (src/render/SceneLight.ts), whose
+// own sun it takes
+const FS_TRACED = FS.replace('\n', '\n#define TRACED\n').replace('uniform vec3 u_sun;', '').replace('//TRACE', () => GLSL_TRAFFIC_LIGHT);
 
 const INST = 17; // floats per instance
 const RAIL_ZOOM = 15;
 const TIE_ZOOM = 16.3;
 const TIE_GAP = 0.61; // m, concrete ties at 24 in
 const RAIL_TOP = 0.7; // m above the ground: ballast, tie, rail
+/** on Google's surface, whose photographs have the bed and ties: rails alone, this far down */
+const SUNK = 0.45;
 // the track's grade: the ground along the line averaged over ±SETTLE_N samples
 // SETTLE_STEP apart (so a dip in the elevation data becomes an embankment)
 const SETTLE_STEP = 8;
+/** heights with roofs and trees in them: a line climbs no steeper than ROOF_RISE a sample, looked for over ROOF_N; a jump of ROOF_JUMP (m) is up onto something else */
+const ROOF_RISE = 0.24, ROOF_N = 90, ROOF_JUMP = 2.5;
 /** the 3D track's reach from the view (m): ballast out to RAIL_FAR, rails within RAIL_NEAR, ties within TIE_REACH */
 const RAIL_FAR = 3000;
 const RAIL_NEAR = 900;
@@ -197,6 +252,7 @@ interface Draw {
   vao: WebGLVertexArrayObject;
   vbo: WebGLBuffer;
   ibo: WebGLBuffer;
+  sbo?: WebGLBuffer;
   inst: Float32Array;
   n: number;
   /** instances uploaded once (and shifted with u_shift), not every frame */
@@ -230,7 +286,21 @@ export class TrafficLayer implements CustomLayerInterface {
   private map?: MlMap;
   private gl?: WebGL2RenderingContext;
   private prog?: WebGLProgram;
+  private traced?: WebGLProgram | null;
   private loc = new Map<string, WebGLUniformLocation | null>();
+  private tracedLoc = new Map<string, WebGLUniformLocation | null>();
+  /** the light traced through the map, when it's on */
+  light: SceneLight | null = null;
+  /** heights from elsewhere than MapLibre's terrain (Google's cities), roofs, trees and all */
+  ground: ((lon: number, lat: number) => number | null) | null = null;
+  /** …counted from the ellipsoid; the map's own zero is this high there now (it moves with the view) */
+  zero: () => number = () => 0;
+  private get datum(): number {
+    return this.ground ? this.zero() : 0;
+  }
+  private get railTop(): number {
+    return this.ground ? RAIL_TOP - SUNK : RAIL_TOP;
+  }
   private draws = new Map<string, Draw>();
   private flightsOn = false;
   private trainsOn = false;
@@ -243,10 +313,21 @@ export class TrafficLayer implements CustomLayerInterface {
   /** the track's segments by 0.02° cell, so a build only looks at the lines near it */
   /** the ballast texture (null until loaded) */
   private ballast: WebGLTexture | null = null;
+  /** the trains' paint */
+  private skins: SkinStore | null = null;
+  /** its detail: a full size texture, or a half (for skins made from then on) */
+  set skinScale(v: number) {
+    this.scale = v;
+    if (this.skins) this.skins.scale = v;
+  }
+  private scale = 1;
   private railIndex: { lines: [number, number][][]; cells: Map<string, number[]> } | null = null;
   private checkAt = 0;
   private railBuilt = 0;
+  private netOn3D = false;
   private demGen = 0;
+  /** where each train was when last worked out */
+  private farOff = new Map<string, { x: number; y: number; at: number }>();
 
   constructor() {
     this.flights.onChange = () => this.onStatus?.();
@@ -285,7 +366,12 @@ export class TrafficLayer implements CustomLayerInterface {
     this.map = map;
     this.gl = gl as WebGL2RenderingContext;
     this.prog = program(this.gl, VS, FS);
+    this.traced = undefined;
     this.loc.clear();
+    this.tracedLoc.clear();
+    this.placedAt = null;
+    this.skins = new SkinStore(this.gl, () => map.triggerRepaint());
+    this.skins.scale = this.scale;
     this.loadBallast();
     this.draws.clear();
     this.rail = null;
@@ -353,7 +439,7 @@ export class TrafficLayer implements CustomLayerInterface {
             'line-color': '#8fb4ff',
             'line-width': ['interpolate', ['exponential', 1.6], ['zoom'], 4, 0.8, 10, 1.6, 15, 3, 17, 5],
             // the 3D track takes over close in (it ends a few km out: faintly beyond)
-            'line-opacity': ['interpolate', ['linear'], ['zoom'], 4, 0.55, 14.5, 0.7, 16, 0.3],
+            'line-opacity': this.netOpacity(),
           },
         },
         before,
@@ -382,15 +468,52 @@ export class TrafficLayer implements CustomLayerInterface {
     this.updateMarkers(true);
   }
 
+  /** (over Google's hills and cuts a flat line would run in and out of the ground: the 3D rails take over there) */
+  private netOpacity(): ['interpolate', ['linear'], ['zoom'], ...number[]] {
+    return this.ground ? ['interpolate', ['linear'], ['zoom'], 4, 0.55, 13, 0.6, 14.6, 0] : ['interpolate', ['linear'], ['zoom'], 4, 0.55, 14.5, 0.7, 16, 0.3];
+  }
   private demTimer = 0;
-  private onSource = (e: { sourceId?: string; tile?: unknown }) => {
-    // terrain tiles arrived under the 3D track: rebuild it on them (once they settle)
-    if (e.sourceId !== 'dem' || !e.tile) return;
-    clearTimeout(this.demTimer);
+  /** how much hills are exaggerated; 0: the map is flat */
+  private hills(): number {
+    return this.ground ? 1 : (this.map?.getTerrain()?.exaggeration ?? (this.map?.getTerrain() ? 1 : 0));
+  }
+  /** the ground's height (m); null: not known yet */
+  private groundAt(lon: number, lat: number): number | null {
+    const z = this.rawAt(lon, lat);
+    return z === null ? null : z - this.datum;
+  }
+  private rawAt(lon: number, lat: number): number | null {
+    return this.ground ? this.ground(lon, lat) : (this.map!.queryTerrainElevation([lon, lat]) ?? null);
+  }
+  /** the lowest there is close by either side of a line from a to b (m); NaN: not known */
+  private beside(aLon: number, aLat: number, bLon: number, bLat: number): number {
+    const k = Math.cos((aLat * Math.PI) / 180), dx = (bLon - aLon) * k, dy = bLat - aLat, l = Math.hypot(dx, dy) || 1;
+    let low = NaN;
+    for (const m of [-14, -7, 7, 14]) {
+      const q = m / 111320 / l, z = this.rawAt(aLon - (dy * q) / k, aLat + dx * q);
+      if (z !== null && !(low <= z)) low = z;
+    }
+    return low;
+  }
+  /** it may have changed: the track goes down afresh (once it settles) */
+  groundMoved() {
+    if (this.map?.getLayer('amtrak-net') && this.netOn3D !== !!this.ground) {
+      this.netOn3D = !!this.ground;
+      this.map.setPaintProperty('amtrak-net', 'line-opacity', this.netOpacity());
+    }
+    if (!this.trainsOn) return;
+    // (one's due already. Not put off by every tile: following a train they never stop coming,
+    // and it would ride at the height of the first, coarse ones)
+    if (this.demTimer) return;
     this.demTimer = window.setTimeout(() => {
+      this.demTimer = 0;
       this.demGen++;
       this.map?.triggerRepaint();
     }, 400);
+  }
+  private onSource = (e: { sourceId?: string; tile?: unknown }) => {
+    // terrain tiles arrived under the 3D track: rebuild it on them (once they settle)
+    if (e.sourceId === 'dem' && e.tile) this.groundMoved();
   };
 
   private updateCentre = () => {
@@ -478,10 +601,8 @@ export class TrafficLayer implements CustomLayerInterface {
 
   /** an aircraft's drawn height (m): with exaggerated terrain, its height above the ground is kept */
   private heightOf(a: Aircraft, p: AcPose): number {
-    const map = this.map!;
-    const terr = map.getTerrain();
-    const gnd = terr ? (map.queryTerrainElevation([p.lon, p.lat]) ?? 0) : 0;
-    const exag = terr?.exaggeration ?? 0;
+    const exag = this.hills();
+    const gnd = exag ? (this.groundAt(p.lon, p.lat) ?? 0) : 0;
     return a.ground ? gnd + gearHeight(a.model) : exag ? p.alt + gnd - gnd / exag : p.alt;
   }
 
@@ -527,7 +648,7 @@ export class TrafficLayer implements CustomLayerInterface {
       // MapLibre's near clip plane sits at about 1/75 of the camera's distance to the
       // ground centre; high up, that distance is long, so the camera has to hang back
       // further or the target is clipped away
-      const agl = at.h - (map.getTerrain() ? (map.queryTerrainElevation([at.lon, at.lat]) ?? 0) : 0);
+      const agl = at.h - (this.hills() ? (this.groundAt(at.lon, at.lat) ?? 0) : 0);
       const toGround = Math.max(100, agl) / Math.max(0.15, Math.cos(pitch * D));
       const chase = Math.max(this.chase, toGround / 55);
       const horiz = chase * Math.sin(pitch * D), up = chase * Math.cos(pitch * D);
@@ -576,7 +697,7 @@ export class TrafficLayer implements CustomLayerInterface {
     const c = cars[Math.min(1, cars.length - 1)];
     if (!c) return null;
     const [zF, zB] = this.bogieZ(c);
-    return { lon: c.lon, lat: c.lat, h: (zF + zB) / 2 + RAIL_TOP + 2.5 };
+    return { lon: c.lon, lat: c.lat, h: (zF + zB) / 2 + this.railTop + 2.5 };
   }
 
   /**
@@ -585,12 +706,12 @@ export class TrafficLayer implements CustomLayerInterface {
    * never below the ground itself.
    */
   private bogieZ(car: CarPose): [number, number] {
-    const map = this.map!;
-    const terr = map.getTerrain();
-    if (!terr) return [0, 0];
+    const exag = this.hills();
+    if (!exag) return [0, 0];
     const path = car.path;
-    if (!path) return [map.queryTerrainElevation([car.f.lon, car.f.lat]) ?? 0, map.queryTerrainElevation([car.b.lon, car.b.lat]) ?? 0];
-    return [this.gradeAt(path, car.sF, terr.exaggeration ?? 1), this.gradeAt(path, car.sB, terr.exaggeration ?? 1)];
+    if (!path) return [this.groundAt(car.f.lon, car.f.lat) ?? 0, this.groundAt(car.b.lon, car.b.lat) ?? 0];
+    const d = this.datum;
+    return [this.gradeAt(path, car.sF, exag) - d, this.gradeAt(path, car.sB, exag) - d];
   }
 
   /**
@@ -603,15 +724,18 @@ export class TrafficLayer implements CustomLayerInterface {
     const gen = `${this.demGen},${exag}`;
     let c = this.grades.get(path);
     if (!c || c.gen !== gen) this.grades.set(path, (c = { gen, raw: new Map(), z: new Map() }));
-    const cache = c;
-    const map = this.map!;
+    const cache = c, solid = !!this.ground, W = 2 * SETTLE_N + (solid ? ROOF_N : 0);
     const raw = (k: number) => {
       let v = cache.raw.get(k);
       if (v === undefined) {
         const p = pointAt(path, k * SETTLE_STEP);
-        const z = map.queryTerrainElevation([p.lon, p.lat]);
+        const z = this.rawAt(p.lon, p.lat);
         // (not loaded yet: not kept, asked again next time)
-        if (z === null || z === undefined) return 0;
+        // (Google's say when more has come: see groundMoved)
+        if (z === null) {
+          if (solid) cache.raw.set(k, NaN);
+          return solid ? NaN : this.datum;
+        }
         cache.raw.set(k, (v = z));
       }
       return v;
@@ -619,13 +743,17 @@ export class TrafficLayer implements CustomLayerInterface {
     const graded = (k: number) => {
       let v = cache.z.get(k);
       if (v === undefined) {
-        const seq = new Array<number>(4 * SETTLE_N + 1);
+        const seq = new Array<number>(2 * W + 1);
         let all = true;
-        for (let d = -2 * SETTLE_N; d <= 2 * SETTLE_N; d++) {
-          seq[d + 2 * SETTLE_N] = raw(k + d);
+        for (let d = -W; d <= W; d++) {
+          seq[d + W] = raw(k + d);
           if (!cache.raw.has(k + d)) all = false;
         }
-        v = settleSeq(seq)[2 * SETTLE_N];
+        v = settleSeq(seq, solid, (i) => {
+          const a = pointAt(path, (k + i - W) * SETTLE_STEP), b = pointAt(path, (k + i - W + 1) * SETTLE_STEP);
+          return this.beside(a.lon, a.lat, b.lon, b.lat);
+        })[W];
+        if (Number.isNaN(v)) return this.datum;
         if (all) cache.z.set(k, v);
       }
       return v;
@@ -636,11 +764,13 @@ export class TrafficLayer implements CustomLayerInterface {
   }
 
 
-  render(gl: WebGLRenderingContext | WebGL2RenderingContext, args: CustomRenderMethodInput) {
-    const g = gl as WebGL2RenderingContext;
-    const map = this.map;
-    if (!map || !this.prog || this.hidden || (!this.flightsOn && !this.trainsOn)) return;
-    this.updateMarkers();
+  /**
+   * What's in view, placed for this frame. Asked for by the light under everything
+   * (boxes) before this layer's own turn comes, so both show the same moment.
+   */
+  private placedAt: { args: CustomRenderMethodInput; drawn: number; now: number; cam: [number, number, number] | null; flat: Float64Array; ox: number; oy: number } | null = null;
+  private place(g: WebGL2RenderingContext, args: CustomRenderMethodInput) {
+    const map = this.map!;
     // following: the time the camera was placed for, so the target sits still on screen
     const now = this.followed && this.frameT ? this.frameT : Date.now();
     const gv = globeView(args);
@@ -652,8 +782,8 @@ export class TrafficLayer implements CustomLayerInterface {
     // the camera in the flat frame: where the matrix's x, y and w rows are all zero
     const cam = gv.t > 0 ? null : eyeOf(flat);
     const zoom = map.getZoom();
-    const terr = map.getTerrain();
-    const ground = (lon: number, lat: number) => (terr ? (map.queryTerrainElevation([lon, lat]) ?? 0) : 0);
+    const terr = !!this.hills();
+    const ground = (lon: number, lat: number) => (terr ? (this.groundAt(lon, lat) ?? 0) : 0);
     // metres per screen pixel at the centre (the culling's size test)
     const mppC = (EARTH * Math.cos((c.lat * Math.PI) / 180)) / (512 * 2 ** zoom);
     const w0 = flat[15] || 1; // w at the origin (the view centre)
@@ -697,6 +827,8 @@ export class TrafficLayer implements CustomLayerInterface {
       d.n++;
     };
 
+    // nothing real-scale shows farther off than this (30 km, and as far again as the camera is high)
+    const reach = (30000 + (cam ? Math.hypot(cam[0], cam[1], cam[2]) * 8 : 1e6 * mpmAt(c.lat)) / mpmAt(c.lat)) * mpmAt(c.lat);
     let drawn = 0;
     const D = Math.PI / 180;
     if (this.flightsOn) {
@@ -715,21 +847,26 @@ export class TrafficLayer implements CustomLayerInterface {
     }
     if (this.trainsOn) {
       for (const t of this.amtrak.trains.values()) {
+        // (most are nowhere near: those are only looked for now and then)
+        const far = this.farOff.get(t.id);
+        if (far && gv.t === 0 && now - far.at < 4000 && now >= far.at && Math.hypot(far.x - ox, far.y - oy) > reach) continue;
         const cars = carPoses(t, now);
         if (!cars.length) continue;
         // the whole train culled at once, by its middle and length
         const mid = cars[cars.length >> 1];
         const [mmx, mmy] = merc(mid.lon, mid.lat);
+        this.farOff.set(t.id, { x: mmx, y: mmy, at: now });
+        if (gv.t === 0 && Math.hypot(mmx - ox, mmy - oy) > reach) continue;
         const z = ground(mid.lon, mid.lat) * mpmAt(mid.lat);
         if (!visible(mmx, mmy, z, t.length)) continue;
         for (const car of cars) {
           const [mx, my] = merc(car.lon, car.lat);
           const spec = CARS[car.kind];
-          const cols = spec.nose && t.consist.locoLivery ? t.consist.locoLivery : t.consist.livery;
+          const cols = [spec.tone, spec.tone, spec.tone];
           // on its bogies: the height between them, tilted up or down the grade
           const [zF, zB] = this.bogieZ(car);
           const pitch = Math.atan2(zF - zB, 2 * car.bo);
-          push('c:' + car.kind, () => carMesh(car.kind), mx, my, (zF + zB) / 2 + RAIL_TOP, car.lat, [car.heading * D, pitch, 0], cols);
+          push('c:' + car.kind, () => carMesh(car.kind), mx, my, (zF + zB) / 2 + this.railTop, car.lat, [car.heading * D, pitch, 0], cols);
           drawn++;
         }
       }
@@ -738,7 +875,7 @@ export class TrafficLayer implements CustomLayerInterface {
         if (terr) this.checkRailGround();
         // where the camera stands, on the ground (lon, lat)
         const camLL = cam ? unmerc(cam[0] + ox, cam[1] + oy) : ([c.lng, c.lat] as [number, number]);
-        this.ensureRail(g, zoom, !!terr, camLL, [c.lng, c.lat]);
+        this.ensureRail(g, zoom, terr, camLL, [c.lng, c.lat]);
         const r = this.rail;
         if (r) {
           let d = this.draws.get('rail');
@@ -749,6 +886,7 @@ export class TrafficLayer implements CustomLayerInterface {
           d.inst.fill(0, 0, INST);
           d.inst[0] = r.ox - ox;
           d.inst[1] = r.oy - oy;
+          d.inst[2] = -this.datum * r.mpm;
           d.inst[3] = r.mpm;
           d.inst[7] = 1;
           d.n = 1;
@@ -770,20 +908,105 @@ export class TrafficLayer implements CustomLayerInterface {
       }
     }
 
+    return (this.placedAt = { args, drawn, now, cam, flat, ox, oy });
+  }
+
+  /**
+   * The vehicles near the view as boxes, for the light to trace: a car is one, an aircraft
+   * a body, two wings, a tailplane and a fin. Metres from `origin` (x east, y north).
+   */
+  boxes(g: WebGL2RenderingContext, args: CustomRenderMethodInput, origin: [number, number], mpm: number): Boxes | null {
+    if (!this.map || !this.prog || this.hidden || (!this.flightsOn && !this.trainsOn)) return null;
+    const at = this.place(g, args);
+    const dx = (at.ox - origin[0]) / mpm, dy = (origin[1] - at.oy) / mpm;
+    const list: { d: number; key: string; I: Float32Array; o: number }[] = [];
+    for (const [key, dr] of this.draws) {
+      if (key[1] !== ':') continue;
+      for (let i = 0; i < dr.n; i++) {
+        const o = i * INST;
+        list.push({ d: Math.hypot(dr.inst[o], dr.inst[o + 1], dr.inst[o + 2]) / mpm, key, I: dr.inst, o });
+      }
+    }
+    if (!list.length) return null;
+    // (the nearest; far or high up they'd cast nothing that shows)
+    list.sort((a, b) => a.d - b.d);
+    const out: number[] = [];
+    for (const { d, key, I, o } of list) {
+      if (d > 4000 || out.length >= 44 * 16) break;
+      const pos = [I[o] / mpm + dx, -I[o + 1] / mpm + dy, I[o + 2] / I[o + 3]];
+      // the model's axes in the world: what the shader's orient() does to each
+      const ch = Math.cos(I[o + 4]), sh = Math.sin(I[o + 4]), cp = Math.cos(I[o + 5]), sp = Math.sin(I[o + 5]), cr = Math.cos(I[o + 6]), sr = Math.sin(I[o + 6]);
+      const turn = (x: number, y: number, z: number): [number, number, number] => {
+        const x1 = x * cr + z * sr, z1 = -x * sr + z * cr;
+        const y2 = y * cp - z1 * sp, z2 = y * sp + z1 * cp;
+        return [x1 * ch + y2 * sh, -x1 * sh + y2 * ch, z2];
+      };
+      const body = [I[o + 8], I[o + 9], I[o + 10]].map((v) => v ** 2.2);
+      const grey = [0.5, 0.53, 0.56];
+      // a box: its middle and its three half edges (model frame; they needn't be square to each other)
+      const box = (m: number[], a: number[], b: number[], c: number[], col: number[]) => {
+        const M = turn(m[0], m[1], m[2]).map((v, i) => v + pos[i]);
+        const [A, B, C] = [a, b, c].map((v) => turn(v[0], v[1], v[2]));
+        const cx = (p: number[], q: number[]) => [p[1] * q[2] - p[2] * q[1], p[2] * q[0] - p[0] * q[2], p[0] * q[1] - p[1] * q[0]];
+        const bc = cx(B, C), det = A[0] * bc[0] + A[1] * bc[1] + A[2] * bc[2];
+        if (Math.abs(det) < 1e-6) return;
+        for (const r of [bc, cx(C, A), cx(A, B)]) {
+          const k = r.map((v) => v / det);
+          out.push(k[0], k[1], k[2], -(k[0] * M[0] + k[1] * M[1] + k[2] * M[2]));
+        }
+        out.push(col[0], col[1], col[2], 0);
+      };
+      if (key[0] === 'c') {
+        const s = CARS[key.slice(2) as keyof typeof CARS];
+        box([0, 0, (s.z0 + s.z1) / 2], [s.W / 2, 0, 0], [0, s.L / 2, 0], [0, 0, (s.z1 - s.z0) / 2], body);
+      } else for (const b of aircraftBoxes(key.slice(2))) box(b[0], b[1], b[2], b[3], b[4] ? body : grey);
+    }
+    return { data: new Float32Array(out), n: out.length / 16 };
+  }
+
+  render(gl: WebGLRenderingContext | WebGL2RenderingContext, args: CustomRenderMethodInput) {
+    const g = gl as WebGL2RenderingContext;
+    const map = this.map;
+    if (!map || !this.prog || this.hidden || (!this.flightsOn && !this.trainsOn)) return;
+    this.updateMarkers();
+    const at = this.placedAt?.args === args ? this.placedAt : this.place(g, args);
+    this.placedAt = null;
+    const { drawn, now, cam, flat, ox, oy } = at;
+    const gv = globeView(args);
+    const c = map.getCenter();
+    const D = Math.PI / 180;
+
     // ---- draw
-    g.useProgram(this.prog);
+    let prog = this.prog, loc = this.loc;
+    if (this.light && this.light.lights) {
+      if (this.traced === undefined)
+        try {
+          this.traced = program(g, VS, FS_TRACED);
+        } catch (e) {
+          console.error('traced traffic', e);
+          this.traced = null;
+        }
+      if (this.traced) (prog = this.traced), (loc = this.tracedLoc);
+    }
+    g.useProgram(prog);
     const U = (n: string) => {
-      if (!this.loc.has(n)) this.loc.set(n, g.getUniformLocation(this.prog!, n));
-      return this.loc.get(n)!;
+      if (!loc.has(n)) loc.set(n, g.getUniformLocation(prog, n));
+      return loc.get(n)!;
     };
+    if (prog === this.traced) {
+      this.light!.bindFor(g, U, 1, true);
+      g.uniform1f(U('u_mpm'), mpmAt(c.lat));
+    }
     g.uniformMatrix4fv(U('u_flat'), false, new Float32Array(flat));
     g.uniformMatrix4fv(U('u_sphere'), false, new Float32Array(gv.sphere));
     g.uniform1f(U('u_globe'), gv.t);
     g.uniform2f(U('u_origin'), ox, oy);
     g.uniform3f(U('u_eye'), gv.eye[0], gv.eye[1], gv.eye[2]);
-    const [az, el] = sunPosition(now, c.lat, c.lng);
-    const ce = Math.cos(el * D);
-    g.uniform3f(U('u_sun'), Math.sin(az * D) * ce, Math.cos(az * D) * ce, Math.sin(el * D));
+    if (prog !== this.traced) {
+      const [az, el] = sunPosition(now, c.lat, c.lng);
+      const ce = Math.cos(el * D);
+      g.uniform3f(U('u_sun'), Math.sin(az * D) * ce, Math.cos(az * D) * ce, Math.sin(el * D));
+    }
     g.enable(g.DEPTH_TEST);
     g.depthFunc(g.LEQUAL);
     g.depthMask(true);
@@ -793,8 +1016,21 @@ export class TrafficLayer implements CustomLayerInterface {
     g.activeTexture(g.TEXTURE0);
     g.bindTexture(g.TEXTURE_2D, this.ballast);
     g.uniform1i(U('u_ballast'), 0);
+    g.uniform1i(U('u_skinC'), 6);
+    g.uniform1i(U('u_skinM'), 7);
     for (const [key, d] of this.draws) {
       if (!d.n) continue;
+      // (a vehicle's own box would shade it: only the track looks at them)
+      if (prog === this.traced) g.uniform1i(U('u_boxes'), key === 'rail' || key === 'ties' ? this.light!.boxCount : 0);
+      const skin = key[0] === 'c' ? this.skins!.get(key.slice(2)) : null;
+      g.uniform1i(U('u_skin'), skin ? 1 : 0);
+      if (skin) {
+        g.activeTexture(g.TEXTURE6);
+        g.bindTexture(g.TEXTURE_2D, skin.colour);
+        g.activeTexture(g.TEXTURE7);
+        g.bindTexture(g.TEXTURE_2D, skin.matter);
+        g.activeTexture(g.TEXTURE0);
+      }
       g.uniform1f(U('u_pull'), !cam ? 0 : key === 'rail' || key === 'ties' ? 1 : key[0] === 'c' ? 0.3 : 0);
       if (d.mesh.hubs) {
         const hv = new Float32Array(12);
@@ -816,7 +1052,12 @@ export class TrafficLayer implements CustomLayerInterface {
       g.drawArraysInstanced(g.TRIANGLES, 0, d.mesh.count, d.n);
     }
     g.bindVertexArray(null);
-    g.bindTexture(g.TEXTURE_2D, null);
+    for (const u of [g.TEXTURE7, g.TEXTURE6, g.TEXTURE0]) {
+      g.activeTexture(u);
+      g.bindTexture(g.TEXTURE_2D, null);
+    }
+    this.skins!.tidy();
+    if (prog === this.traced) this.light!.unbind(g, 1);
     g.enable(g.BLEND);
     g.depthMask(false);
     // keep them moving
@@ -828,6 +1069,14 @@ export class TrafficLayer implements CustomLayerInterface {
     const vbo = g.createBuffer()!;
     const ibo = g.createBuffer()!;
     g.bindVertexArray(vao);
+    let sbo: WebGLBuffer | undefined;
+    if (mesh.uv) {
+      sbo = g.createBuffer()!;
+      g.bindBuffer(g.ARRAY_BUFFER, sbo);
+      g.bufferData(g.ARRAY_BUFFER, mesh.uv, g.STATIC_DRAW);
+      g.enableVertexAttribArray(10);
+      g.vertexAttribPointer(10, 2, g.FLOAT, false, 0, 0);
+    } else g.vertexAttrib2f(10, -1, -1);
     g.bindBuffer(g.ARRAY_BUFFER, vbo);
     g.bufferData(g.ARRAY_BUFFER, mesh.data, g.STATIC_DRAW);
     const s = 7 * 4;
@@ -846,7 +1095,7 @@ export class TrafficLayer implements CustomLayerInterface {
       g.vertexAttribDivisor(loc, 1);
     }
     g.bindVertexArray(null);
-    return { mesh, vao, vbo, ibo, inst: new Float32Array(INST * 16), n: 0 };
+    return { mesh, vao, vbo, ibo, sbo, inst: new Float32Array(INST * 16), n: 0 };
   }
 
   private dropDraw(g: WebGL2RenderingContext, d: Draw) {
@@ -861,12 +1110,12 @@ export class TrafficLayer implements CustomLayerInterface {
    * was laid on are checked each frame, and a change rebuilds it (not too often).
    */
   private checkRailGround() {
-    const r = this.rail, map = this.map!;
+    const r = this.rail;
     if (!r || !r.checks.length || performance.now() - this.railBuilt < 1500) return;
     const n = r.checks.length / 3;
     for (let k = 0; k < 24; k++) {
       const i = (this.checkAt = (this.checkAt + 1) % n) * 3;
-      const z = map.queryTerrainElevation([r.checks[i], r.checks[i + 1]]);
+      const z = this.rawAt(r.checks[i], r.checks[i + 1]);
       if (z !== null && Math.abs(z - r.checks[i + 2]) > 0.4) {
         this.demGen++;
         return;
@@ -926,7 +1175,7 @@ export class TrafficLayer implements CustomLayerInterface {
     const gridM = R / 5;
     const gLat = gridM / 111320, gLon = gLat / Math.max(0.2, Math.cos((pLat * Math.PI) / 180));
     const sx = Math.round(pLon / gLon), sy = Math.round(pLat / gLat);
-    const ties = zoom >= TIE_ZOOM;
+    const ties = zoom >= TIE_ZOOM && !this.ground;
     const key = `${sx},${sy},${R},${near},${ties},${terrain ? this.demGen : -1}`;
     if (key === this.railKey) return;
     this.railKey = key;
@@ -938,9 +1187,9 @@ export class TrafficLayer implements CustomLayerInterface {
     let missing = 0;
     const elev = (lon: number, lat: number) => {
       if (!terrain) return 0;
-      const z = map.queryTerrainElevation([lon, lat]);
-      if (z === null || z === undefined) missing++;
-      return z ?? 0;
+      const z = this.rawAt(lon, lat);
+      if (z === null) missing++;
+      return z ?? (this.ground ? NaN : this.datum);
     };
     // the segments in the area, in line order, joined into runs and clipped to it (a
     // straight can run kilometres between points, so by segment, not by point), then
@@ -986,11 +1235,15 @@ export class TrafficLayer implements CustomLayerInterface {
       });
       if (terrain) {
         for (let i = 0; i < pts.length; i += 12) checks.push(rn[i][0], rn[i][1], pts[i][2]);
-        settle(pts);
+        settle(pts, !!this.ground, (i) => {
+          const j = Math.min(i, rn.length - 2);
+          return this.beside(rn[j][0], rn[j][1], rn[j + 1][0], rn[j + 1][1]);
+        });
+        for (const p of pts) if (Number.isNaN(p[2])) p[2] = this.datum;
       }
       // the ballast everywhere; the rails only along the stretches near the camera (by
       // point, with a point of overlap so the rails reach across the edge)
-      trackMesh(mb, pts, (i) => Math.hypot(pts[i][0] - ncx, pts[i][1] - ncy) < near);
+      trackMesh(mb, pts, (i) => Math.hypot(pts[i][0] - ncx, pts[i][1] - ncy) < near, !!this.ground);
       if (!ties) continue;
       let carry = 0;
       for (let i = 1; i < pts.length; i++) {
@@ -1024,14 +1277,39 @@ export class TrafficLayer implements CustomLayerInterface {
     this.rail = { mesh: mb.build(), ties: new Float32Array(tieList), ox, oy, mpm, checks: new Float64Array(checks), tex };
     this.railBuilt = performance.now();
     // built ahead of some of the terrain: try again shortly
-    if (missing) {
+    if (missing && !this.ground) {
       clearTimeout(this.demTimer);
       this.demTimer = window.setTimeout(() => {
+        this.demTimer = 0;
         this.demGen++;
         map.triggerRepaint();
       }, 1000);
     }
   }
+}
+
+/** an aircraft's parts as boxes (middle, three half edges, painted), laid out as aircraftMesh does */
+function aircraftBoxes(model: string): [number[], number[], number[], number[], boolean][] {
+  const s = specOf(model), L = s.L, S = s.S, D = s.D ?? Math.max(1.1, L * 0.1), r = D / 2;
+  const heli = s.lay === 'heli', fighter = s.lay === 'fighter', small = s.lay === 'prop1' || s.lay === 'prop2';
+  const out: [number[], number[], number[], number[], boolean][] = [];
+  const e = r * 0.85;
+  out.push([[0, heli ? L * 0.2 : 0, 0], [e, 0, 0], [0, L * (heli ? 0.22 : 0.44), 0], [0, 0, e], true]);
+  if (heli) {
+    out.push([[0, -L * 0.25, r * 0.3], [r * 0.2, 0, 0], [0, L * 0.25, 0], [0, 0, r * 0.2], true]);
+    return out;
+  }
+  const sw = Math.tan(((s.sweep ?? (fighter ? 40 : 25)) * Math.PI) / 180);
+  const root = fighter ? L * 0.42 : small ? S * 0.15 : Math.max(D * 1.4, S * 0.18), tip = root * (fighter ? 0.15 : small ? 0.75 : 0.28);
+  const wy = fighter ? -L * 0.08 : small ? L * 0.12 : L * 0.04 + (s.lay === 'tail2' || s.lay === 'tail3' ? -L * 0.06 : 0);
+  const wz = s.high ? r * 0.82 : -r * 0.55, span = S / 2 - r * 0.9, chord = (root + tip) / 2, rise = s.high ? -0.01 : fighter ? -0.03 : 0.08;
+  for (const side of [1, -1])
+    out.push([[side * (r * 0.9 + span / 2), wy - (span / 2) * sw - chord * 0.25, wz + (span / 2) * rise], [(side * span) / 2, (-span / 2) * sw, (span / 2) * rise], [0, chord / 2, 0], [0, 0, Math.max(0.15, root * 0.05)], false]);
+  const fin = Math.max(D * 0.6, s.H - D - (small ? 0.6 : D * 0.45)), fr = fighter ? L * 0.18 : Math.max(D * 1.1, L * 0.15), fy = -L / 2 + fr * (fighter ? 0.9 : 0.75), up = small ? r * 0.35 : fighter ? 0 : r * 0.65;
+  const hs = fighter ? S * 0.6 : small ? S * 0.33 : S * 0.36;
+  out.push([[0, fy - fr * 0.25 - fin * 0.35, up + r * 0.5 + fin / 2], [0.15, 0, 0], [0, fr * 0.38, 0], [0, -fin * 0.37, fin / 2], true]);
+  out.push([[0, fy - fr * 0.4 - (s.tee ? fin * 0.7 : hs * sw * 0.15), s.tee ? up + r * 0.6 + fin : up + r * 0.4], [hs / 2, 0, 0], [0, fr * 0.28, 0], [0, 0, 0.12], true]);
+  return out;
 }
 
 /** the eye of a perspective matrix: the point where its clip x, y and w are all zero */
@@ -1072,14 +1350,61 @@ function clipSeg(a: [number, number], c: [number, number], x0: number, y0: numbe
  * data under a line has bumps and dips (and the line itself is a little off the real
  * track), which this irons out without burying the track in a cutting.
  */
-function settle(pts: [number, number, number][]) {
-  const z = settleSeq(pts.map((p) => p[2]));
+function settle(pts: [number, number, number][], solid: boolean, beside: (i: number) => number) {
+  const z = settleSeq(pts.map((p) => p[2]), solid, beside);
   for (let i = 0; i < pts.length; i++) pts[i][2] = z[i];
 }
 
-/** heights SETTLE_STEP apart → the grade (see settle): lifted over dips, then smoothed again */
-function settleSeq(raw: number[]): number[] {
+/** heights SETTLE_STEP apart → the grade (see settle): lifted over dips, then smoothed again. `beside`: the ground next to a point, on Google's surface */
+function settleSeq(raw: number[], solid: boolean, beside: (i: number) => number): number[] {
   const n = raw.length;
+  if (solid) {
+    // (under what no train could climb: bridges over it, trees, station roofs)
+    raw = raw.slice();
+    // (not known yet: as the nearest that is)
+    for (let i = 1; i < n; i++) if (Number.isNaN(raw[i])) raw[i] = raw[i - 1];
+    for (let i = n - 2; i >= 0; i--) if (Number.isNaN(raw[i])) raw[i] = raw[i + 1];
+    if (Number.isNaN(raw[0])) return raw;
+    // (gaps in a bridge, a car's length or a few: the line runs a little off the real track)
+    const most = raw.map((_, i) => Math.max(...raw.slice(Math.max(0, i - 5), i + 6)));
+    raw = raw.map((z, i) => Math.max(z, Math.min(...most.slice(Math.max(0, i - 5), i + 6))));
+    // From either end: up as fast as a train climbs. Where it jumps, that's a road over or
+    // along the line: on along the ground beside it, till what's on top comes down again.
+    // (The way onto a bridge of its own is even, and it stays up there. Where it isn't: what
+    // goes on for 400 m, level and no higher than bridges are, is the line's own.)
+    const own = (i: number, by: number, was: number) => {
+      let rough = 0, k = 0;
+      for (; k < 50; k++) {
+        const j = i + k * by;
+        if (j < 0 || j >= n || raw[j] <= was + ROOF_JUMP || raw[j] > was + 28) return false;
+        if (k && Math.abs(raw[j] - raw[j - by]) > 1) rough++;
+      }
+      return rough < 6;
+    };
+    const side = new Map<number, number>();
+    const pass = (from: number, by: number) => {
+      const z = raw.slice();
+      let under = false;
+      for (let i = from + by; i >= 0 && i < n; i += by) {
+        const was = z[i - by];
+        if (under ? raw[i] <= was + ROOF_RISE * 2 : raw[i] <= was + ROOF_JUMP) under = false;
+        else if (!under) {
+          if (own(i, by, was)) continue;
+          under = true;
+        }
+        if (!under) z[i] = Math.min(raw[i], was + ROOF_RISE);
+        else {
+          let b = side.get(i);
+          if (b === undefined) side.set(i, (b = beside(i)));
+          // (never down: what's beside a bridge is the river)
+          z[i] = Number.isNaN(b) ? was : Math.max(was, Math.min(was + ROOF_RISE, b));
+        }
+      }
+      return z;
+    };
+    const there = pass(0, 1), back = pass(n - 1, -1);
+    raw = there.map((z, i) => Math.min(z, back[i]));
+  }
   const mean = (v: number[]) => {
     const pre = new Float64Array(n + 1);
     for (let i = 0; i < n; i++) pre[i + 1] = pre[i] + v[i];
@@ -1095,8 +1420,8 @@ function settleSeq(raw: number[]): number[] {
 }
 
 /** ballast, its embankment and two rails along a line of local points (x east, y north, z ground, m) */
-function trackMesh(b: MeshBuilder, pts: [number, number, number][], near: (i: number) => boolean) {
-  const n = pts.length;
+function trackMesh(b: MeshBuilder, pts: [number, number, number][], near: (i: number) => boolean, bare: boolean) {
+  const n = pts.length, down = bare ? SUNK : 0;
   // left normals (averaged at the joints)
   const nrm: [number, number][] = [];
   for (let i = 0; i < n; i++) {
@@ -1104,7 +1429,7 @@ function trackMesh(b: MeshBuilder, pts: [number, number, number][], near: (i: nu
     const dx = c[0] - a[0], dy = c[1] - a[1], l = Math.hypot(dx, dy) || 1;
     nrm.push([-dy / l, dx / l]);
   }
-  const at = (i: number, off: number, z: number): [number, number, number] => [pts[i][0] + nrm[i][0] * off, pts[i][1] + nrm[i][1] * off, pts[i][2] + z];
+  const at = (i: number, off: number, z: number): [number, number, number] => [pts[i][0] + nrm[i][0] * off, pts[i][1] + nrm[i][1] * off, pts[i][2] + z - down];
   // a strip along the line between two points of the cross-section (offset, height);
   // (io, iz) is a point inside the solid it bounds, for the facing
   const strip = (o0: number, z0: number, o1: number, z1: number, m: number, io: number, iz: number, only?: boolean[]) => {
@@ -1116,8 +1441,8 @@ function trackMesh(b: MeshBuilder, pts: [number, number, number][], near: (i: nu
 
   // ballast: 3.4 m across the top, sloping shoulders, then an embankment down into
   // the ground (it shows where the line crosses a dip)
-  strip(-1.7, 0.35, 1.7, 0.35, M.BALLAST, 0, -1);
-  for (const s of [1, -1]) {
+  if (!bare) strip(-1.7, 0.35, 1.7, 0.35, M.BALLAST, 0, -1);
+  for (const s of bare ? [] : [1, -1]) {
     strip(s * 1.7, 0.35, s * 2.8, -0.05, M.BALLAST, 0, -1);
     strip(s * 2.8, -0.05, s * 4.4, -1.1, M.EMBANK, 0, -3);
   }

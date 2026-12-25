@@ -22,6 +22,10 @@ export const M = {
   /** propeller blades and spinner, spinning about hub k of the mesh (12 + k, k < 4) */
   PROP: 12,
   PROPBLUR: 16, // the faint disc of the spinning blades
+  FRAME: 17, // bogies, underframes: grimy dark paint
+  WHEEL: 18, // wheels: worn steel
+  LAMP: 19, // headlights, lit
+  RED: 20, // marker lamps, lit
 } as const;
 
 export interface Mesh {
@@ -33,6 +37,8 @@ export interface Mesh {
   max: [number, number, number];
   /** propeller hubs (model frame): PROP + k vertices spin about hub k, around y */
   hubs?: [number, number, number][];
+  /** texture coordinates, 2 per vertex (below 0: none), for a painted skin */
+  uv?: Float32Array;
 }
 
 type V3 = [number, number, number];
@@ -198,6 +204,46 @@ export class MeshBuilder {
         this.tri(at(null), at(a0), at(a1), m, n, [c[0] - n[0], c[1] - n[1], c[2] - n[2]]);
       }
     }
+  }
+
+  /** a closed cylinder: length t along the axis */
+  cylinder(c: V3, r: number, t: number, axis: 'x' | 'y' | 'z', m: number, N = 16) {
+    const k = axis === 'x' ? 0 : axis === 'y' ? 1 : 2, u = (k + 1) % 3, w = (k + 2) % 3;
+    const at = (a: number, s: number, rr: number): V3 => {
+      const p: V3 = [c[0], c[1], c[2]];
+      p[k] += (s * t) / 2;
+      p[u] += Math.cos(a) * rr;
+      p[w] += Math.sin(a) * rr;
+      return p;
+    };
+    const dir = (a: number): V3 => {
+      const n: V3 = [0, 0, 0];
+      n[u] = Math.cos(a);
+      n[w] = Math.sin(a);
+      return n;
+    };
+    for (let i = 0; i < N; i++) {
+      const a0 = (i / N) * Math.PI * 2, a1 = ((i + 1) / N) * Math.PI * 2, n0 = dir(a0), n1 = dir(a1);
+      this.triN(at(a0, -1, r), at(a1, -1, r), at(a1, 1, r), n0, n1, n1, m);
+      this.triN(at(a0, -1, r), at(a1, 1, r), at(a0, 1, r), n0, n1, n0, m);
+      for (const s of [1, -1]) {
+        const n: V3 = [0, 0, 0];
+        n[k] = s;
+        this.triN(at(0, s, 0), at(a0, s, r), at(a1, s, r), n, n, n, m);
+      }
+    }
+  }
+
+  /** a bar from a to b, r thick each way */
+  prism(a: V3, b: V3, r: number, m: number) {
+    const d: V3 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]], l = Math.hypot(d[0], d[1], d[2]) || 1;
+    const h: V3 = Math.abs(d[2]) / l < 0.9 ? [0, 0, 1] : [1, 0, 0];
+    let u: V3 = [d[1] * h[2] - d[2] * h[1], d[2] * h[0] - d[0] * h[2], d[0] * h[1] - d[1] * h[0]];
+    const lu = Math.hypot(u[0], u[1], u[2]);
+    u = [(u[0] / lu) * r, (u[1] / lu) * r, (u[2] / lu) * r];
+    const w: V3 = [(d[1] * u[2] - d[2] * u[1]) / l, (d[2] * u[0] - d[0] * u[2]) / l, (d[0] * u[1] - d[1] * u[0]) / l];
+    const at = (p: V3, i: number, j: number): V3 => [p[0] + u[0] * i + w[0] * j, p[1] + u[1] * i + w[1] * j, p[2] + u[2] * i + w[2] * j];
+    this.hexa([at(a, -1, -1), at(a, 1, -1), at(a, 1, 1), at(a, -1, 1), at(b, -1, -1), at(b, 1, -1), at(b, 1, 1), at(b, -1, 1)], m);
   }
 
   build(): Mesh {

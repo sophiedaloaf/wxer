@@ -184,7 +184,7 @@ uniform sampler3D u_vol;
 uniform sampler3D u_max;
 uniform sampler3D u_noise;
 uniform int u_hasWater;
-uniform sampler2D u_water;  // the water in view (OceanLayer's surface)
+uniform sampler2D u_water;  // the water in view (WaterLayer's surface)
 uniform int u_hasSolid;
 uniform sampler2D u_solid;  // buildings standing in front of it
 out vec4 frag;

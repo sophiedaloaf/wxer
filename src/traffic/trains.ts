@@ -2,91 +2,116 @@
 // The live feed gives where a train is, not its consist: the consist here is the usual
 // one for the route (Superliners out West, Viewliners/Amfleets in the East, Chargers and
 // Ventures in the Midwest…), not that day's actual train.
+//
+// A carbody is one skin: a cross-section carried along the car, and a front face that
+// stands back from the car's end by `front(u, z)` metres (a raked windscreen, a long
+// nose). It is textured by projection, from the side, from above and end on; the paint
+// itself is made by src/traffic/trainPaint.ts, which shares `layoutOf`.
 
 import { M, MeshBuilder, type Mesh } from './mesh.ts';
 
 type RGB = [number, number, number];
+type V3 = [number, number, number];
 
-interface CarSpec {
+export interface CarSpec {
   /** length, width (m); body bottom and top above the rail (m) */
   L: number;
   W: number;
   z0: number;
   z1: number;
-  /** paint bands up the side: [from, to (0…1 of the body height), material]. A window
-   *  band (WIN) on a locomotive is its cab's side windows, drawn on the cab only. */
-  bands: [number, number, number][];
-  /** windows along both sides: [bottom, top (0…1 of the body height), width, pitch (m)] */
-  win?: [number, number, number, number][];
-  /** side doors: centre along the car (m from the middle), and top (0…1 of the height) */
-  doors?: { y: number[]; top: number; w?: number };
-  /**
-   * nose at the front: length (m), how far down the top comes (0…1 of the height), how
-   * much the sides pull in; `shoulder` (0…1): only the body above it slopes down (the
-   * paint below runs straight to the front); `ws`: which of the slope's six steps the windscreen spans (from, to)
-   */
-  nose?: { len: number; drop: number; point?: number; shoulder?: number; ws?: [number, number] };
-  /** cab length behind the nose (m): where a locomotive's side windows are */
-  cab?: number;
-  /** roof gear: a pantograph (electric), or radiator fans (diesel) */
-  pantograph?: boolean;
-  fans?: number;
-  /** roof shape: how much of the height the roof curve takes */
-  roof?: number;
+  /** where the side turns into the roof (m), and how square that corner is (2 round … 5) */
+  eave: number;
+  square: number;
+  /** how far the side leans in at the sill and at the eave (m), from its widest at `mid` */
+  tuck?: [number, number, number];
+  /** a locomotive's or power car's nose: how far (m) the front stands back from the car's
+   *  end, `u` across (0…1 of the half width) and `z` up (m) */
+  nose?: (u: number, z: number) => number;
+  /** which paint (trainPaint.ts) */
+  paint: string;
+  /** coupled in an articulated set: the bogies are shared, under the gaps */
+  shared?: boolean;
+  gear?: 'diesel' | 'electric';
+  /** headlights and marker lamps on the front: x, z, radius (m), red? */
+  lamps?: [number, number, number, boolean?][];
+  /** the body's average colour, for the light it throws back */
+  tone: RGB;
 }
 
-const WIN = M.DARK, STRIPE = M.BELLY, ACCENT = M.TAIL, BODY = M.BODY;
+/** straight lines between points (z, setback), rounded off over ±`r` metres */
+function curve(pts: [number, number][], r = 0.14): (z: number) => number {
+  const at = (z: number) => {
+    if (z <= pts[0][0]) return pts[0][1];
+    for (let i = 1; i < pts.length; i++)
+      if (z <= pts[i][0]) return pts[i - 1][1] + ((pts[i][1] - pts[i - 1][1]) * (z - pts[i - 1][0])) / (pts[i][0] - pts[i - 1][0]);
+    return pts[pts.length - 1][1];
+  };
+  return (z) => (at(z - r) + at(z - r / 2) + at(z) * 2 + at(z + r / 2) + at(z + r)) / 6;
+}
+
+const p42Rake = curve([[0.9, 0], [1.95, 0.05], [3.05, 0.75], [4.05, 1.4], [4.42, 2.3]], 0.08);
+const chargerRake = curve([[0.9, 0.05], [1.4, 0], [2.35, 0.08], [2.75, 0.25], [3.75, 0.95], [4.1, 1.5], [4.3, 2.4]]);
+const acsRake = curve([[0.9, 0.1], [1.5, 0.05], [2.35, 0], [2.6, 0.12], [3.65, 0.62], [3.9, 0.95], [4.0, 1.5]], 0.1);
+const aveliaRake = curve([[0.55, 0.75], [0.9, 0.2], [1.3, 0], [1.7, 0.08], [2.05, 0.5], [2.35, 1.35], [2.55, 2.1], [3.0, 3.0], [3.5, 3.95], [3.85, 4.95], [4.05, 6.4]], 0.16);
+
+const charger = (paint: string, tone: RGB): CarSpec => ({
+  L: 21.6, W: 3.1, z0: 0.95, z1: 4.3, eave: 3.45, square: 2.5, tuck: [0.02, 0.12, 2.2], paint, tone, gear: 'diesel',
+  nose: (u, z) => chargerRake(z) + 0.7 * u ** 4,
+  lamps: [[-0.98, 2.02, 0.13], [0.98, 2.02, 0.13], [-1.12, 1.78, 0.08, true], [1.12, 1.78, 0.08, true]],
+});
 
 export const CARS: Record<string, CarSpec> = {
   // locomotives
-  p42: { L: 21.0, W: 3.05, z0: 0.95, z1: 4.42, bands: [[0.12, 0.2, STRIPE], [0.2, 0.25, ACCENT], [0.6, 0.76, WIN]], nose: { len: 3.2, drop: 0.38, shoulder: 0.5, ws: [2, 5] }, cab: 2.2, fans: 2, roof: 0.1 },
-  alc42: { L: 21.6, W: 3.2, z0: 0.95, z1: 4.3, bands: [[0.1, 0.22, STRIPE], [0.6, 0.76, WIN]], nose: { len: 3.4, drop: 0.3, point: 0.12, shoulder: 0.52, ws: [2, 5] }, cab: 2.2, fans: 2, roof: 0.14 },
-  sc44: { L: 21.6, W: 3.2, z0: 0.95, z1: 4.3, bands: [[0.1, 0.24, STRIPE], [0.24, 0.3, ACCENT], [0.6, 0.76, WIN]], nose: { len: 3.4, drop: 0.3, point: 0.12, shoulder: 0.52, ws: [2, 5] }, cab: 2.2, fans: 2, roof: 0.14 },
-  acs64: { L: 20.4, W: 3.0, z0: 0.95, z1: 4.0, bands: [[0.1, 0.2, STRIPE], [0.2, 0.26, ACCENT], [0.58, 0.76, WIN]], nose: { len: 1.4, drop: 0.12, shoulder: 0.5, ws: [1, 5] }, cab: 2.0, pantograph: true, roof: 0.1 },
-  acelaPower: { L: 21.2, W: 3.2, z0: 0.9, z1: 4.1, bands: [[0.08, 0.2, STRIPE], [0.52, 0.68, WIN]], nose: { len: 6.5, drop: 0.55, point: 0.35, shoulder: 0.4, ws: [1, 3] }, cab: 1.2, pantograph: true, roof: 0.2 },
+  p42: {
+    L: 21.0, W: 3.05, z0: 0.95, z1: 4.42, eave: 3.95, square: 2.6, tuck: [0, 0.16, 2.9], paint: 'p42', tone: [0.6, 0.61, 0.62], gear: 'diesel',
+    nose: (u, z) => p42Rake(z) + Math.max(0, u - 0.6) * 1.1 + 0.25 * u ** 8,
+    lamps: [[-0.2, 2.45, 0.11], [0.2, 2.45, 0.11], [-0.85, 1.45, 0.1], [0.85, 1.45, 0.1]],
+  },
+  alc42: charger('alc42', [0.13, 0.2, 0.32]),
+  sc44: charger('sc44', [0.55, 0.57, 0.6]),
+  sc44ca: charger('sc44ca', [0.6, 0.61, 0.64]),
+  sc44wa: charger('sc44wa', [0.78, 0.74, 0.64]),
+  acs64: {
+    L: 20.4, W: 2.98, z0: 0.95, z1: 4.0, eave: 3.45, square: 2.8, tuck: [0, 0.1, 2.4], paint: 'acs64', tone: [0.62, 0.63, 0.65], gear: 'electric',
+    nose: (u, z) => acsRake(z) + 0.38 * u ** 5 + 0.1 * u * u,
+    lamps: [[-0.98, 2.12, 0.12], [0.98, 2.12, 0.12], [-0.86, 1.9, 0.08, true], [0.86, 1.9, 0.08, true]],
+  },
+  avelia: {
+    L: 21.0, W: 3.1, z0: 0.62, z1: 4.05, eave: 3.05, square: 2.1, tuck: [0.1, 0.12, 1.9], paint: 'avelia', tone: [0.75, 0.78, 0.82], gear: 'electric',
+    nose: (u, z) => aveliaRake(z) + 1.75 * u ** 3.2,
+    lamps: [],
+  },
   // cars
-  superliner: {
-    L: 25.9, W: 3.07, z0: 0.45, z1: 4.93, roof: 0.12,
-    bands: [[0.44, 0.48, ACCENT], [0.48, 0.53, STRIPE]],
-    win: [[0.22, 0.37, 0.95, 2.05], [0.57, 0.78, 1.45, 1.95]],
-    doors: { y: [0], top: 0.44, w: 1.1 },
-  },
-  amfleet: {
-    L: 25.9, W: 3.2, z0: 0.95, z1: 3.95, roof: 0.28,
-    bands: [[0.3, 0.35, ACCENT], [0.35, 0.42, STRIPE]],
-    win: [[0.45, 0.68, 0.6, 1.08]],
-    doors: { y: [-11.6, 11.6], top: 0.86 },
-  },
-  viewliner: {
-    L: 25.9, W: 3.2, z0: 0.95, z1: 4.1, roof: 0.2,
-    bands: [[0.26, 0.31, ACCENT], [0.31, 0.37, STRIPE]],
-    win: [[0.4, 0.6, 0.95, 2.2], [0.7, 0.8, 0.95, 2.2]],
-    doors: { y: [11.6], top: 0.84 },
-  },
-  venture: {
-    L: 26.0, W: 3.05, z0: 0.95, z1: 4.0, roof: 0.2,
-    bands: [[0.1, 0.22, STRIPE]],
-    win: [[0.38, 0.7, 1.6, 2.2]],
-    doors: { y: [-10.8, 10.8], top: 0.86, w: 1.2 },
-  },
-  calcar: {
-    L: 25.9, W: 3.2, z0: 0.45, z1: 4.9, roof: 0.12,
-    bands: [[0.12, 0.2, STRIPE], [0.44, 0.48, ACCENT]],
-    win: [[0.24, 0.38, 1.0, 2.0], [0.57, 0.78, 1.35, 1.9]],
-    doors: { y: [-7.5, 7.5], top: 0.44, w: 1.2 },
-  },
-  acelaCar: {
-    L: 18.8, W: 3.2, z0: 0.9, z1: 4.1, roof: 0.22,
-    bands: [[0.08, 0.2, STRIPE]],
-    win: [[0.44, 0.66, 1.1, 1.5]],
-    doors: { y: [8.0], top: 0.84 },
-  },
-  talgo: {
-    L: 13.1, W: 2.95, z0: 0.35, z1: 3.4, roof: 0.25,
-    bands: [[0.0, 0.25, STRIPE], [0.25, 0.32, ACCENT]],
-    win: [[0.42, 0.68, 1.0, 1.6]],
-  },
+  superliner: { L: 25.9, W: 3.07, z0: 0.45, z1: 4.93, eave: 4.45, square: 2.3, tuck: [0.02, 0.06, 2.2], paint: 'superliner', tone: [0.6, 0.62, 0.64] },
+  amfleet: { L: 25.9, W: 3.2, z0: 0.98, z1: 3.87, eave: 3.05, square: 2.0, tuck: [0.16, 0.16, 2.05], paint: 'amfleet', tone: [0.55, 0.58, 0.62] },
+  viewliner: { L: 25.9, W: 3.2, z0: 0.95, z1: 4.26, eave: 3.8, square: 2.3, tuck: [0.02, 0.1, 2.3], paint: 'viewliner', tone: [0.58, 0.6, 0.63] },
+  venture: { L: 26.0, W: 3.1, z0: 0.9, z1: 4.2, eave: 3.45, square: 2.4, tuck: [0.03, 0.12, 2.2], paint: 'venture', tone: [0.7, 0.7, 0.68] },
+  calcar: { L: 25.9, W: 3.1, z0: 0.45, z1: 4.9, eave: 4.35, square: 2.4, tuck: [0.02, 0.06, 2.2], paint: 'calcar', tone: [0.55, 0.57, 0.6] },
+  aveliaCar: { L: 18.7, W: 3.1, z0: 0.62, z1: 4.05, eave: 3.15, square: 2.1, tuck: [0.1, 0.1, 1.9], paint: 'aveliaCar', tone: [0.45, 0.55, 0.65], shared: true },
+  talgo: { L: 13.1, W: 2.95, z0: 0.4, z1: 3.4, eave: 2.7, square: 2.3, tuck: [0.1, 0.06, 1.8], paint: 'talgo', tone: [0.72, 0.68, 0.6], shared: true },
 };
+
+/** where each view of a car lies in its texture, in metres (times `S` for pixels): the
+ *  right and left sides, the roof, and the front and rear ends */
+export interface Layout {
+  /** the texture's size, metres */
+  w: number;
+  h: number;
+  /** height of a side strip, and the z of its bottom */
+  hs: number;
+  zb: number;
+  y: { right: number; left: number; roof: number; ends: number };
+}
+/** texture pixels per metre at full size */
+export const TEXELS = 72;
+const PAD = 8 / TEXELS;
+export function layoutOf(s: CarSpec): Layout {
+  const hs = s.z1 - s.z0 + 0.06;
+  const wide = s.L + PAD * 2 > 14.2 ? 2048 / TEXELS : 1024 / TEXELS;
+  const y = { right: PAD, left: PAD * 3 + hs, roof: PAD * 5 + hs * 2, ends: PAD * 7 + hs * 2 + s.W };
+  const h = Math.ceil(((y.ends + hs + PAD) * TEXELS) / 16) * 16;
+  return { w: wide, h: h / TEXELS, hs, zb: s.z0 - 0.03, y };
+}
 
 const cache = new Map<string, Mesh>();
 export function carMesh(kind: string): Mesh {
@@ -96,198 +121,278 @@ export function carMesh(kind: string): Mesh {
 }
 
 /** half the distance between a car's bogie centres (m) */
-export const bogieHalf = (L: number) => (L > 15 ? L / 2 - 2.6 : L / 2 - 1.2);
+export const bogieHalf = (s: CarSpec) => (s.shared ? s.L / 2 + COUPLING / 2 : s.nose ? s.L / 2 - 4.1 : s.L / 2 - 3.1);
 
-/** a boxy section with points on every band edge (crisp colour bands) and a rounded roof */
-function profile(spec: CarSpec): [number, number][] {
-  const roof = spec.roof ?? 0.15;
-  // normalised: x −1…1 across, z −1…1 bottom to top
-  const top = 1 - roof * 2;
-  const zs = new Set<number>([-1, top, -0.9]);
-  for (const [a, b, m] of spec.bands) {
-    if (m === WIN && spec.nose) continue; // a locomotive's cab windows are separate panels
-    zs.add(-1 + 2 * a);
-    zs.add(-1 + 2 * b);
-  }
-  // an edge where the nose's slope starts
-  if (spec.nose) zs.add(-1 + 2 * (spec.nose.shoulder ?? 0.5));
-  const side = [...zs].filter((z) => z <= top && z >= -1).sort((a, b) => b - a);
-  const out: [number, number][] = [[0, 1]];
-  // roof arc to the right eave
-  const N = 8;
-  for (let i = 1; i <= N; i++) {
-    const a = (i / N) * (Math.PI / 2);
-    out.push([0.12 + 0.88 * Math.sin(a), top + (1 - top) * Math.cos(a)]);
-  }
-  // the sides: straight, tucked in a little at the sill
-  for (const z of side) if (z < top) out.push([z < -0.95 ? 0.96 : 1, z]);
-  out.push([0, -1]);
-  // the left: mirror (bottom to top)
-  const right = out.slice(1, out.length - 1);
-  for (let i = right.length - 1; i >= 0; i--) out.push([-right[i][0], right[i][1]]);
-  return out;
+/** half the width of the body at a height */
+function halfWidth(s: CarSpec, z: number): number {
+  const [lo, hi, mid] = s.tuck ?? [0, 0, (s.z0 + s.eave) / 2];
+  const t = z < mid ? lo * ((mid - z) / (mid - s.z0)) ** 2 : hi * (Math.min(1, (z - mid) / (s.eave - mid))) ** 2;
+  return s.W / 2 - t;
 }
 
 function buildCar(s: CarSpec): Mesh {
-  const b = new MeshBuilder();
-  const H = s.z1 - s.z0;
-  const hz = H / 2, zc = (s.z0 + s.z1) / 2;
-  const prof = profile(s);
+  const lay = layoutOf(s);
   const back = -s.L / 2, front = s.L / 2;
-  // stations along the car: where the roof is (top) and how much the sides pull in
-  const st: { y: number; top: number; pinch: number }[] = [{ y: back, top: s.z1, pinch: 0 }];
-  let slopeJ = 99; // first gap on the nose's slope
-  let noseAt = front;
-  if (s.nose) {
-    noseAt = front - s.nose.len;
-    st.push({ y: noseAt, top: s.z1, pinch: 0 });
-    slopeJ = st.length - 1;
-    const N = 6;
-    for (let i = 1; i <= N; i++) {
-      const f = i / N;
-      st.push({ y: noseAt + s.nose.len * f, top: s.z1 - H * s.nose.drop * f ** 1.6, pinch: (s.nose.point ?? 0.08) * f ** 2.2 });
-    }
-  } else st.push({ y: front, top: s.z1, pinch: 0 });
-  // Only the body above the shoulder comes down toward the front: below it the sides,
-  // the paint and the stripes run straight to the nose, and the band above (with the
-  // windscreen) is squeezed into the slope, so its edges stay straight lines across it.
-  const shoulder = s.nose ? s.z0 + H * (s.nose.shoulder ?? 0.5) : s.z1;
-  const pt = (i: number, j: number): [number, number, number] => {
-    const [px, pz] = prof[i % prof.length];
-    const t = st[j];
-    const h = (pz + 1) / 2;
-    const z0 = s.z0 + H * h;
-    const z = z0 <= shoulder ? z0 : shoulder + ((z0 - shoulder) * (t.top - shoulder)) / (s.z1 - shoulder);
-    const k = 1 - t.pinch * Math.min(1, Math.max(0, (h - 0.2) / 0.8));
-    return [px * (s.W / 2) * k, t.y, z];
-  };
-  const ws = s.nose?.ws;
-  const matAt = (j: number, x: number, h: number) => {
-    const roofAt = 1 - (s.roof ?? 0.15) - 0.01;
-    // the windscreen: across the steep middle of the nose's slope (where the roof faces
-    // forward), short of the side pillars and of the nose's lip
-    if (ws && j >= slopeJ + ws[0] && j < slopeJ + ws[1] && h >= roofAt && Math.abs(x) < 0.78) return WIN;
-    if (h >= roofAt) return M.WING;
-    for (const [a, c, m] of s.bands) if (m !== WIN && h >= a - 1e-3 && h <= c + 1e-3) return m;
-    if (h < 0.05) return M.DARK;
-    return BODY;
-  };
-  const P = prof.length;
-  for (let j = 0; j < st.length - 1; j++) {
-    const mid: [number, number, number] = [0, (st[j].y + st[j + 1].y) / 2, (s.z0 + Math.min(st[j].top, st[j + 1].top)) / 2];
-    for (let i = 0; i < P; i++) {
-      const pm = prof[i], pn = prof[(i + 1) % P];
-      const m = matAt(j, (pm[0] + pn[0]) / 2, ((pm[1] + pn[1]) / 2 + 1) / 2);
-      b.quad(pt(i, j), pt(i + 1, j), pt(i + 1, j + 1), pt(i, j + 1), m, mid);
-    }
+  // the cross-section, from the right sill over the roof to the left one
+  const ring: [number, number][] = [];
+  const NS = 8, NR = 9;
+  // a low skirt is cut away round the bogies, up to here
+  const cut = s.L > 15 && s.z0 < 0.6 && !s.nose ? 1.1 : 0;
+  for (let i = 0; i < NS; i++) {
+    const z = cut && i === 1 ? cut : s.z0 + ((s.eave - s.z0) * i) / NS;
+    ring.push([halfWidth(s, z), z]);
   }
-  // the end faces, in horizontal strips between the profile's two sides, so the paint
-  // bands wrap around the ends (the profile is symmetric: top, the right side down to
-  // the bottom, then the left side back up)
-  const R = P / 2;
-  for (const [j, dir] of [[0, -1], [st.length - 1, 1]] as const) {
-    const out: [number, number, number] = [0, st[j].y - dir, (s.z0 + st[j].top) / 2];
-    for (let k = 0; k < R; k++) {
-      const h = ((prof[k][1] + prof[k + 1][1]) / 2 + 1) / 2;
-      let m: number = BODY;
-      for (const [a0, c0, mm] of s.bands) if (mm !== WIN && h >= a0 - 1e-3 && h <= c0 + 1e-3) m = mm;
-      if (h < 0.05) m = M.DARK;
-      b.quad(pt(k, j), pt(k + 1, j), pt((P - k - 1) % P, j), pt((P - k) % P, j), m, out);
-    }
+  const xe = halfWidth(s, s.eave);
+  for (let i = 0; i < NR; i++) {
+    const a = (i / NR) * (Math.PI / 2);
+    ring.push([xe * Math.cos(a) ** (2 / s.square), s.eave + (s.z1 - s.eave) * Math.sin(a) ** (2 / s.square)]);
   }
-  const side = s.W / 2;
-  const zOf = (h: number) => s.z0 + H * h;
+  ring.push([0, s.z1]);
+  for (let i = ring.length - 2; i >= 0; i--) ring.push([-ring[i][0], ring[i][1]]);
+  // …and back along the floor
+  const sill = ring.length - 1, xs = ring[0][0];
+  for (let i = 1; i <= 8; i++) ring.push([-xs + (2 * xs * i) / 8, s.z0]);
+  const K = ring.length;
+  const set = (x: number, z: number) => (s.nose ? s.nose(Math.min(1, Math.abs(x) / Math.max(halfWidth(s, Math.min(z, s.eave)), 0.1)), z) : 0);
 
-  // doors (a grey panel with a small window), then the windows between them
-  const doorW = s.doors?.w ?? 0.95;
-  for (const y of s.doors?.y ?? []) {
-    const top = zOf(s.doors!.top);
-    for (const sx of [1, -1]) {
-      b.box(sx * (side - 0.004), y, (s.z0 + 0.06 + top) / 2, 0.03, doorW, top - s.z0 - 0.06, M.ENGINE);
-      b.box(sx * (side + 0.004), y, top - 0.55, 0.03, doorW * 0.5, 0.6, WIN);
-    }
-  }
-  // a locomotive's cab side windows: on the cab's straight sides, behind the nose
-  if (s.nose) {
-    const band = s.bands.find(([, , m]) => m === WIN);
-    if (band) {
-      const cab = s.cab ?? 2;
-      const w = Math.min(1.5, cab * 0.7);
-      for (const sx of [1, -1]) b.box(sx * (side + 0.002), noseAt - cab / 2, (zOf(band[0]) + zOf(band[1])) / 2, 0.03, w, zOf(band[1]) - zOf(band[0]), WIN);
-    }
-  }
-  for (const [h0, h1, w, pitch] of s.win ?? []) {
-    const margin = s.nose ? 0 : 1.2;
-    const lo = back + margin, hi = (s.nose ? noseAt - (s.cab ?? 2) : front) - margin;
-    const n = Math.floor((hi - lo - w) / pitch) + 1;
-    const first = (lo + hi) / 2 - ((n - 1) * pitch) / 2;
-    for (let k = 0; k < n; k++) {
-      const y = first + k * pitch;
-      if (s.doors?.y.some((d) => Math.abs(d - y) < doorW / 2 + w / 2 + 0.15)) continue;
-      for (const sx of [1, -1]) b.box(sx * (side + 0.002), y, (zOf(h0) + zOf(h1)) / 2, 0.03, w, zOf(h1) - zOf(h0), WIN);
-    }
+  // rows of the ring: along the body, then drawn in to the middle of the front face
+  const rows: V3[][] = [];
+  const bo = bogieHalf(s), arch = 1.95;
+  const steps = s.nose ? [0, 0.35, 0.7, 0.85, 0.93, 0.97, 1] : cut ? [0, ...[-bo - arch, -bo + arch, bo - arch, bo + arch].map((y) => y / s.L + 0.5), 1] : [0, 1];
+  const open = (j: number, k: number) => cut > 0 && (j === 1 || j === 3) && (k === 0 || k === sill - 1);
+  const ends = ring.map(([x, z]) => front - set(x, z));
+  for (const f of steps) rows.push(ring.map(([x, z], k) => [x, back + (ends[k] - back) * f, z]));
+  const body = rows.length - 1;
+  const RINGS = s.nose ? 13 : 1;
+  const zm = s.nose ? s.z0 + (s.eave - s.z0) * 0.42 : (s.z0 + s.z1) / 2;
+  for (let r = 1; r <= RINGS; r++) {
+    const k = 1 - r / RINGS;
+    rows.push(ring.map(([x, z]) => [x * k, front - set(x * k, zm + (z - zm) * k), zm + (z - zm) * k]));
   }
 
-  // running gear: bogies (side frames, bolster, wheels) or a Talgo's single axle sets
-  const bo = bogieHalf(s.L);
-  const wheel = (y: number, r: number) => {
-    for (const x of [-0.75, 0.75]) b.disc([x, y, r], r, 0.13, 'x', M.DARK);
-    b.box(0, y, r, 1.4, 0.16, 0.16, M.DARK); // axle
+  const v: number[] = [], uv: number[] = [];
+  // smooth normals, the faces' own added up at each corner (a flat end keeps its edge)
+  const flatEnd = !s.nose;
+  const nrm = (from: number, to: number) => {
+    const n = rows.map((row) => row.map(() => [0, 0, 0] as V3));
+    for (let j = from; j < to; j++)
+      for (let k = 0; k < K - 1; k++) {
+        if (j < body && k >= sill) continue;
+        const a = rows[j][k], b = rows[j][k + 1], c = rows[j + 1][k + 1], d = rows[j + 1][k];
+        const p = sub(c, a), q = sub(d, b), f = cross(q, p);
+        for (const [jj, kk] of [[j, k], [j, k + 1], [j + 1, k + 1], [j + 1, k]]) for (let i = 0; i < 3; i++) n[jj][kk][i] += f[i];
+      }
+    // (the ring closes on itself round the front)
+    for (let j = body; j < rows.length; j++) for (let i = 0; i < 3; i++) n[j][0][i] = n[j][K - 1][i] = n[j][0][i] + n[j][K - 1][i];
+    return n;
   };
-  if (s.L > 15) {
-    for (const y of [bo, -bo]) {
-      for (const x of [-1.0, 1.0]) b.box(x, y, 0.55, 0.14, 3.0, 0.32, M.DARK);
-      b.box(0, y, Math.min(0.78, s.z0 - 0.08), 2.3, 0.6, 0.22, M.DARK);
-      wheel(y - 1.3, 0.46);
-      wheel(y + 1.3, 0.46);
+  const nBody = flatEnd ? nrm(0, body) : nrm(0, rows.length - 1);
+  const nFront = flatEnd ? null : nBody;
+  const middle: V3 = [0, 0, (s.z0 + s.z1) / 2];
+  const put = (p: V3, n: V3, t: [number, number]) => {
+    let l = Math.hypot(n[0], n[1], n[2]) || 1;
+    // (outward: away from the car's axis, or its front)
+    const o = n[0] * p[0] + n[1] * Math.max(0, p[1] - (front - 6)) * 0.3 + n[2] * (p[2] - middle[2]);
+    if (o < 0) l = -l;
+    v.push(p[0], p[1], p[2], n[0] / l, n[1] / l, n[2] / l, M.BODY);
+    uv.push(t[0] / lay.w, t[1] / lay.h);
+  };
+  const along = (right: boolean, y: number) => PAD + (right ? y - back : front - y);
+  const up = (z: number) => lay.zb + lay.hs - z;
+  type Map2 = (p: V3) => [number, number];
+  const sideMap = (right: boolean): Map2 => (p) => [along(right, p[1]), (right ? lay.y.right : lay.y.left) + up(p[2])];
+  const roofMap: Map2 = (p) => [along(true, p[1]), lay.y.roof + p[0] + s.W / 2];
+  const frontMap: Map2 = (p) => [PAD + s.W / 2 - p[0], lay.y.ends + up(p[2])];
+  const rearMap: Map2 = (p) => [PAD * 3 + s.W * 1.5 + p[0], lay.y.ends + up(p[2])];
+  const quad = (p: V3[], n: V3[], map: Map2) => {
+    for (const i of [0, 2, 1, 0, 3, 2]) put(p[i], n[i], map(p[i]));
+  };
+  for (let j = 0; j < rows.length - 1; j++) {
+    const isFront = j >= body;
+    for (let k = 0; k < K - 1; k++) {
+      if (!isFront && (k >= sill || open(j, k))) continue;
+      const p = [rows[j][k], rows[j][k + 1], rows[j + 1][k + 1], rows[j + 1][k]];
+      const N: V3 = [0, 1, 0];
+      const n = isFront && !nFront ? [N, N, N, N] : [nBody[j][k], nBody[j][k + 1], nBody[j + 1][k + 1], nBody[j + 1][k]];
+      const dx = Math.abs(ring[k + 1][0] - ring[k][0]), dz = Math.abs(ring[k + 1][1] - ring[k][1]);
+      quad(p, n, isFront ? frontMap : dx > dz * 1.4 ? roofMap : sideMap(ring[k][0] + ring[k + 1][0] > 0));
     }
-  } else wheel(-bo, 0.4);
-  // underframe tanks and boxes between the bogies (a low floor leaves no room)
-  if (s.z0 > 0.7) {
-    b.box(0, 0, s.z0 - 0.3, s.W * 0.62, s.L > 15 ? (bo - 1.9) * 2 : s.L * 0.4, 0.55, M.DARK);
   }
-  // couplers and gangway diaphragms at each coupled end
-  const ends = s.nose ? [back] : [back, front];
-  for (const y of ends) {
-    const out = Math.sign(y);
-    b.box(0, y + out * 0.25, 0.88, 0.3, 0.55, 0.28, M.DARK);
-    if (!s.nose) {
-      const dh = Math.min(H - 0.45, 2.35);
-      b.box(0, y + out * 0.22, s.z0 + 0.3 + dh / 2, Math.min(s.W * 0.72, 2.25), 0.44, dh, M.DARK);
-    }
+  // the rear end
+  const mid: V3 = [0, back, zm], N: V3 = [0, -1, 0];
+  for (let k = 0; k < K - 1; k++) for (const p of [mid, rows[0][k + 1], rows[0][k]]) {
+    v.push(p[0], p[1], p[2], N[0], N[1], N[2], M.BODY);
+    const t = rearMap(p);
+    uv.push(t[0] / lay.w, t[1] / lay.h);
   }
-  if (s.nose) {
-    // pilot (plough) and the lights on the nose
-    b.box(0, front - 0.25, 0.62, s.W * 0.86, 0.7, 0.55, M.DARK);
-    for (const x of [-0.95, 0.95]) b.box(x * (s.W / 3.2), front + 0.01, s.z0 + 0.45, 0.25, 0.06, 0.18, M.WING);
-    // diesel: radiator fans along the roof's rear; electric: the pantograph
-    for (let k = 0; k < (s.fans ?? 0); k++) b.box(0, back + 2.0 + k * 1.7, s.z1 + 0.04, 1.35, 1.35, 0.12, M.DARK);
-    if (s.fans) b.box(0, back + 7.5, s.z1 + 0.1, 0.5, 0.9, 0.22, M.DARK); // exhaust stack
-  }
-  if (s.pantograph) {
-    const y = -s.L * 0.2;
-    b.box(0, y, s.z1 + 0.1, 1.1, 1.8, 0.14, M.DARK);
-    b.box(0, y + 0.5, s.z1 + 0.5, 0.06, 1.4, 0.04, M.DARK);
-    b.box(0, y + 0.8, s.z1 + 0.85, 0.06, 1.0, 0.04, M.DARK);
-    b.box(0, y + 1.2, s.z1 + 1.05, 1.9, 0.12, 0.05, M.ENGINE);
-  }
-  return b.build();
+
+  const b = new MeshBuilder();
+  // (over the wheels: a dark box to look into)
+  if (cut) for (const y of [bo, -bo]) b.box(0, y, cut + 0.04, s.W - 0.1, arch * 2, 0.06, M.FRAME);
+  // the floor, following the front
+  for (const j of Array.from({ length: body }, (_, i) => i)) if (!(cut && (j === 1 || j === 3))) b.quad(rows[j][0], rows[j][sill], rows[j + 1][sill], rows[j + 1][0], M.FRAME, [0, rows[j][0][1], s.z0 + 1]);
+  gear(b, s, (x, z) => front - set(x, z));
+  const extra = b.build();
+  const data = new Float32Array(v.length + extra.data.length);
+  data.set(v);
+  data.set(extra.data, v.length);
+  const st = new Float32Array((data.length / 7) * 2).fill(-1);
+  st.set(uv);
+  return { data, count: data.length / 7, min: extra.min, max: extra.max, uv: st };
 }
 
-// ---- liveries (body, stripe, accent)
-const STAINLESS: [RGB, RGB, RGB] = [[0.72, 0.74, 0.77], [0.07, 0.2, 0.47], [0.75, 0.1, 0.14]];
-const PHASE7: [RGB, RGB, RGB] = [[0.17, 0.22, 0.3], [0.0, 0.44, 0.74], [0.86, 0.87, 0.9]];
-const MIDWEST: [RGB, RGB, RGB] = [[0.83, 0.84, 0.86], [0.09, 0.28, 0.58], [0.2, 0.22, 0.27]];
-const CALIFORNIA: [RGB, RGB, RGB] = [[0.82, 0.83, 0.86], [0.05, 0.24, 0.55], [0.93, 0.72, 0.1]];
-const CASCADES: [RGB, RGB, RGB] = [[0.88, 0.84, 0.74], [0.35, 0.22, 0.15], [0.13, 0.35, 0.25]];
-const ACELA: [RGB, RGB, RGB] = [[0.84, 0.86, 0.89], [0.1, 0.17, 0.33], [0.4, 0.55, 0.75]];
+/** what hangs under, stands on and joins the carbody */
+function gear(b: MeshBuilder, s: CarSpec, frontAt: (x: number, z: number) => number) {
+  const back = -s.L / 2, front = s.L / 2;
+  const F = M.FRAME, W = M.WHEEL, S = M.ENGINE;
+  const loco = !!s.nose;
+  const bo = bogieHalf(s);
+
+  // ---- bogies: wheelsets, side frames dropped between the axles, coil springs, dampers
+  const r = loco ? 0.52 : s.L < 15 ? 0.4 : 0.46, half = loco ? 1.4 : 1.3;
+  const wheels = (y: number) => {
+    for (const x of [-0.76, 0.76]) {
+      b.cylinder([x, y, r], r, 0.13, 'x', W, 18);
+      b.cylinder([x * 1.02, y, r], r * 0.62, 0.15, 'x', F, 14);
+      b.cylinder([x * 1.34, y, r], 0.13, 0.22, 'x', S, 10);
+      b.box(x * 1.33, y, r + 0.02, 0.2, 0.36, 0.34, F);
+    }
+    b.cylinder([0, y, r], 0.09, 1.5, 'x', F, 8);
+  };
+  const bogie = (y: number) => {
+    wheels(y - half);
+    wheels(y + half);
+    for (const x of [-1.03, 1.03]) {
+      b.box(x, y, 0.5, 0.15, 1.3, 0.2, F);
+      for (const e of [-1, 1]) {
+        b.prism([x, y + e * 0.6, 0.52], [x, y + e * 0.85, 0.78], 0.085, F);
+        b.box(x, y + e * (half - 0.05), 0.82, 0.15, 1.05, 0.13, F);
+        b.cylinder([x, y + e * 0.38, 0.72], 0.13, 0.26, 'z', S, 10);
+        b.prism([x * 1.1, y + e * 0.2, 0.92], [x * 1.1, y + e * 0.95, 0.62], 0.035, S);
+      }
+      b.box(x, y, 0.88, 0.3, 0.9, 0.12, F);
+    }
+    b.box(0, y, 0.7, 2.0, 0.5, 0.24, F);
+  };
+  if (s.L < 15) for (const y of [bo, -bo]) wheels(y);
+  else for (const y of [bo, -bo]) bogie(y);
+
+  // ---- under the floor: tanks, batteries, compressors, no two alike
+  if (s.z0 > 0.7) {
+    const span = bo - half - 0.9;
+    if (loco) {
+      const w = s.W * 0.86;
+      if (s.gear === 'diesel') {
+        // the fuel tank, its lower edges cut away
+        const y0 = -span * 0.75, y1 = span * 0.75;
+        b.hexa([[-w * 0.36, y0, 0.32], [w * 0.36, y0, 0.32], [w * 0.36, y1, 0.32], [-w * 0.36, y1, 0.32], [-w / 2, y0, 0.98], [w / 2, y0, 0.98], [w / 2, y1, 0.98], [-w / 2, y1, 0.98]], F);
+      } else b.box(0, 0, 0.66, w, span * 1.7, 0.6, F);
+      for (const x of [-1, 1]) b.cylinder([x * w * 0.4, -span * 0.9, 0.72], 0.17, 1.2, 'y', S, 10);
+    } else {
+      let y = -span;
+      for (let i = 0; y < span - 0.6; i++) {
+        const q = (n: number) => ((Math.sin((i + 1) * n * 12.9898) * 43758.5453) % 1 + 1) % 1;
+        const l = 0.7 + q(1) * 1.7, h = 0.3 + q(2) * 0.3;
+        if (q(3) < 0.25) for (const x of [-1, 1]) b.cylinder([x * 0.95, y + l / 2, s.z0 - 0.27], 0.2, l, 'y', S, 10);
+        else for (const x of [-1, 1]) b.box(x * (s.W * 0.27), y + l / 2, s.z0 - h / 2, s.W * (0.3 + 0.08 * q(4)), l, h, F);
+        y += l + 0.15 + q(5) * 0.7;
+      }
+      b.box(0, 0, s.z0 - 0.12, 0.5, span * 2, 0.24, F);
+    }
+  }
+
+  // ---- the ends: couplers, hoses, gangways
+  const coupler = (y: number, d: number) => {
+    b.box(0, y + d * 0.3, 0.86, 0.22, 0.7, 0.22, F);
+    b.box(0, y + d * 0.62, 0.86, 0.34, 0.24, 0.34, S);
+    for (const x of [-0.45, 0.45]) b.prism([x, y - d * 0.05, 0.85], [x * 0.7, y + d * 0.4, 0.55], 0.03, F);
+  };
+  const gangway = (y: number, d: number) => {
+    const top = Math.min(s.z0 + 2.55, s.z1 - 0.35), lo = s.z0 + (s.z0 < 0.7 && s.z1 > 4.5 ? 2.1 : 0.15);
+    const t = Math.min(lo + 2.2, top + (s.z1 > 4.5 ? 1.7 : 0));
+    for (const x of [-0.62, 0.62]) b.box(x, y + d * 0.22, (lo + t) / 2, 0.2, 0.46, t - lo, F);
+    b.box(0, y + d * 0.22, t, 1.44, 0.46, 0.18, F);
+    b.box(0, y + d * 0.2, lo - 0.04, 1.3, 0.42, 0.06, S);
+  };
+  if (s.shared && !loco) {
+    // articulated: a bellows the size of the body fills the gap
+    for (const d of [-1, 1]) for (let i = 0; i < 3; i++) b.box(0, d * (s.L / 2 + 0.06 + i * 0.15), (s.z0 + s.z1) / 2 + 0.05, s.W * (i & 1 ? 0.84 : 0.88), 0.1, (s.z1 - s.z0) * 0.86, F);
+  } else {
+    coupler(back, -1);
+    if (!loco) coupler(front, 1);
+    if (!loco) (gangway(back, -1), gangway(front, 1));
+    else gangway(back, -1);
+    // grab irons by the end doors, and the marker lamps
+    for (const x of [-1, 1]) b.cylinder([x * (s.W / 2 - 0.22), back - 0.02, Math.min(3.5, s.z1 - 0.7)], 0.07, 0.06, 'y', M.RED, 10);
+  }
+
+  if (!loco) return;
+  // ---- a locomotive's own
+  for (const [x, z, rr, red] of s.lamps ?? []) b.cylinder([x, frontAt(x, z) - 0.02, z], rr, 0.12, 'y', red ? M.RED : M.LAMP, 14);
+  const side = s.W / 2;
+  if (s.paint !== 'avelia') {
+    // the pilot: a plough in two faces, with the coupler over it
+    const y = front - 0.25, w = s.W * 0.46;
+    b.hexa([[-w, y - 0.75, 0.16], [w, y - 0.75, 0.16], [w * 0.9, y - 0.02, 0.16], [-w * 0.9, y - 0.02, 0.16], [-w, y - 0.75, 0.62], [w, y - 0.75, 0.62], [w * 0.9, y - 0.16, 0.62], [-w * 0.9, y - 0.16, 0.62]], s.paint === 'p42' ? M.FRAME : M.ENGINE);
+    b.box(0, front - 0.6, 0.8, s.W * 0.88, 0.8, 0.4, F);
+    coupler(front - 0.25, 1);
+    // cab steps and their handrails
+    const cab = front - (s.paint === 'p42' ? 3.0 : 3.15);
+    for (const x of [-1, 1]) {
+      for (let i = 0; i < 3; i++) b.box(x * (side - 0.12), cab, 0.42 + i * 0.24, 0.26, 0.6, 0.03, S);
+      for (const e of [-0.33, 0.33]) {
+        b.box(x * (side - 0.03), cab + e, 0.68, 0.05, 0.05, 0.6, F);
+        b.prism([x * (side + 0.05), cab + e * 1.35, 1.15], [x * (side + 0.05), cab + e * 1.35, 2.55], 0.02, S);
+      }
+      // mirrors
+      b.box(x * (side + 0.07), cab + 0.9, 2.95, 0.1, 0.07, 0.42, F);
+    }
+  } else {
+    // the power car's skirts between the wheels
+    for (const x of [-1, 1]) b.box(x * (side - 0.2), 0, 0.5, 0.08, s.L - 13, 0.34, F);
+  }
+  // ---- on the roof
+  const z = s.z1;
+  if (s.gear === 'diesel') {
+    for (const x of [-0.35, 0.35]) b.cylinder([x, front - 3.1, z + 0.07], 0.09, 0.2, 'z', x < 0 ? M.LAMP : M.RED, 10);
+    // horns
+    for (const x of [-0.12, 0, 0.12]) b.prism([x, front - 4.4, z + 0.12], [x * 1.3, front - 3.95, z + 0.12], 0.05, S);
+    // the exhaust, and the radiator fans sunk in their rings
+    b.box(0, s.paint === 'p42' ? -1.5 : 0.5, z + 0.05, 0.75, 1.1, 0.16, F);
+    for (let k = 0; k < (s.paint === 'p42' ? 2 : 3); k++) {
+      b.cylinder([0, back + 2.0 + k * 1.75, z + 0.02], 0.72, 0.12, 'z', S, 24);
+      b.cylinder([0, back + 2.0 + k * 1.75, z + 0.025], 0.64, 0.14, 'z', F, 24);
+    }
+  } else {
+    const pan = (y: number, raised: boolean) => {
+      b.box(0, y, z + 0.1, 1.0, 1.9, 0.08, F);
+      for (const x of [-0.45, 0.45]) for (const e of [-0.8, 0.8]) b.cylinder([x, y + e, z + 0.04], 0.07, 0.2, 'z', M.RUST, 8);
+      const knee: V3 = raised ? [0, y - 1.15, z + 0.85] : [0, y - 1.3, z + 0.26];
+      const top: V3 = raised ? [0, y + 0.55, z + 1.55] : [0, y + 0.6, z + 0.36];
+      b.prism([-0.3, y + 0.5, z + 0.15], knee, 0.045, S);
+      b.prism([0.3, y + 0.5, z + 0.15], knee, 0.045, S);
+      b.prism(knee, [-0.4, top[1], top[2]], 0.032, S);
+      b.prism(knee, [0.4, top[1], top[2]], 0.032, S);
+      for (const e of [-0.18, 0.18]) {
+        b.box(0, top[1] + e, top[2] + 0.05, 1.25, 0.06, 0.04, F);
+        for (const x of [-1, 1]) b.prism([x * 0.62, top[1] + e, top[2] + 0.05], [x * 0.92, top[1] + e, top[2] - 0.12], 0.02, F);
+      }
+    };
+    pan(s.paint === 'avelia' ? -5.5 : -5.4, true);
+    if (s.paint !== 'avelia') pan(4.4, false);
+    // the high-voltage line and its insulators
+    b.prism([0.55, -4.2, z + 0.25], [0.55, 2.6, z + 0.25], 0.025, S);
+    for (const y of [-4, -2, 0, 2]) b.cylinder([0.55, y, z + 0.1], 0.06, 0.28, 'z', M.RUST, 8);
+    for (const y of [-2.4, 0.2]) b.box(-0.2, y, z + 0.04, 0.9, 1.5, 0.16, F);
+  }
+}
+
+const sub = (a: V3, b: V3): V3 => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const cross = (a: V3, b: V3): V3 => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
 
 export interface Consist {
   /** car kinds, front to back */
   cars: string[];
-  livery: [RGB, RGB, RGB];
-  /** livery of the locomotives, when it differs */
-  locoLivery?: [RGB, RGB, RGB];
 }
 
 const rep = (k: string, n: number) => Array.from({ length: n }, () => k);
@@ -295,19 +400,17 @@ const rep = (k: string, n: number) => Array.from({ length: n }, () => k);
 /** the usual consist for a route (Amtraker's route names) */
 export function consistFor(route: string): Consist {
   const r = route.toLowerCase();
-  if (r.includes('acela')) return { cars: ['acelaPower', ...rep('acelaCar', 9), 'acelaPower'], livery: ACELA };
-  if (/zephyr|empire builder|southwest chief|coast starlight|sunset|texas eagle|city of new orleans|capitol limited|floridian/.test(r))
-    return { cars: ['p42', 'p42', ...rep('superliner', 8)], livery: STAINLESS };
-  if (r.includes('auto train')) return { cars: ['p42', 'p42', ...rep('superliner', 10)], livery: STAINLESS };
-  if (/crescent|silver|palmetto|lake shore|cardinal|meteor|star/.test(r))
-    return { cars: ['alc42', ...rep('viewliner', 2), ...rep('amfleet', 6)], livery: STAINLESS, locoLivery: PHASE7 };
-  if (/northeast regional|keystone|vermonter|carolinian/.test(r))
-    return { cars: ['acs64', ...rep('amfleet', 7)], livery: STAINLESS };
-  if (/cascades/.test(r)) return { cars: ['sc44', ...rep('talgo', 12)], livery: CASCADES };
-  if (/capitol corridor|san joaquin|gold runner|surfliner/.test(r)) return { cars: ['sc44', ...rep('calcar', 5)], livery: CALIFORNIA };
+  if (r.includes('acela')) return { cars: ['avelia', ...rep('aveliaCar', 9), 'avelia'] };
+  if (/zephyr|empire builder|southwest chief|coast starlight|sunset|texas eagle|city of new orleans|capitol limited|floridian/.test(r) && !/illinois zephyr/.test(r))
+    return { cars: ['alc42', 'alc42', ...rep('superliner', 8)] };
+  if (r.includes('auto train')) return { cars: ['p42', 'p42', ...rep('superliner', 10)] };
+  if (/crescent|silver|palmetto|lake shore|cardinal|meteor|star/.test(r)) return { cars: ['p42', ...rep('viewliner', 3), ...rep('amfleet', 5)] };
+  if (/northeast regional|keystone|vermonter|carolinian/.test(r)) return { cars: ['acs64', ...rep('amfleet', 7)] };
+  if (/cascades/.test(r)) return { cars: ['sc44wa', ...rep('talgo', 12)] };
+  if (/capitol corridor|san joaquin|gold runner|surfliner/.test(r)) return { cars: ['sc44ca', ...rep('calcar', 5)] };
   if (/hiawatha|wolverine|lincoln|illini|saluki|blue water|pere marquette|river runner|sandburg|illinois zephyr|borealis/.test(r))
-    return { cars: ['sc44', ...rep('venture', 5)], livery: MIDWEST };
-  return { cars: ['alc42', ...rep('amfleet', 5)], livery: STAINLESS, locoLivery: PHASE7 };
+    return { cars: ['sc44', ...rep('venture', 5)] };
+  return { cars: ['p42', ...rep('amfleet', 5)] };
 }
 
 /** gap between coupled cars (m): couplers and diaphragms */

@@ -8,7 +8,7 @@
 // line behind the locomotive, each set on its two bogies, so a train bends around
 // curves.
 
-import { COUPLING, CARS, consistFor, type Consist } from './trains.ts';
+import { bogieHalf, COUPLING, CARS, consistFor, type Consist } from './trains.ts';
 
 const API = 'https://api-v3.amtraker.com/v3/trains';
 const POLL = 60000;
@@ -188,6 +188,15 @@ export function pointAt(p: Path, s: number, hint = 0): { lon: number; lat: numbe
   const n = p.s.length;
   s = Math.max(0, Math.min(p.s[n - 1], s));
   let i = Math.max(0, Math.min(n - 2, hint));
+  if (!hint) {
+    // (nothing to go by: halving, not from the start of a line that crosses the country)
+    let hi = n - 1;
+    while (hi - i > 1) {
+      const m = (i + hi) >> 1;
+      if (p.s[m] <= s) i = m;
+      else hi = m;
+    }
+  }
   while (i > 0 && p.s[i] > s) i--;
   while (i < n - 2 && p.s[i + 1] < s) i++;
   const seg = p.s[i + 1] - p.s[i] || 1;
@@ -461,7 +470,7 @@ export function carPoses(t: Train, now: number): CarPose[] {
   t.consist.cars.forEach((kind, n) => {
     const L = CARS[kind].L;
     // the car's bogies: on the line, the car on the chord between them
-    const bo = L > 15 ? L / 2 - 2.6 : L / 2 - 1.2;
+    const bo = bogieHalf(CARS[kind]);
     const sF = head - t.dir * (off + L / 2 - bo);
     const sB = head - t.dir * (off + L / 2 + bo);
     const a = pointAtX(t.path!, sF, hint);

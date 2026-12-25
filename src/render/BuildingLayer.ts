@@ -20,17 +20,44 @@
 // targets and are composited at full resolution with their depth, so terrain, clouds
 // and everything else still sort against them.
 
+import { Temporal, jitterAt } from './Temporal.ts';
 import type { CustomLayerInterface, CustomRenderMethodInput, Map as MlMap } from 'maplibre-gl';
 import { globeView, mul } from './globe.ts';
 import { GLSL_PBR } from './pbr.ts';
+import { GLSL_ROOMS, roomPictures } from './rooms.ts';
+import { mapEdge } from './CloudLayer.ts';
 import { sunEcef, sunLocal } from '../sun.ts';
+import type { Plants, PlantView } from './Plants.ts';
+import { ALONE, type PhotoTiles } from '../photo/PhotoTiles.ts';
 import type { BuildRequest, BuildResult } from '../buildings/buildings.worker.ts';
+import type { MaterialRequest, MaterialResult } from '../buildings/materials.worker.ts';
 
 const TZ = 14;
 const STRIDE = 24;
 const EARTH = 2 * Math.PI * 6371008.8;
 const ELEV_W = 1024;
 
+/** the photographs buildings are clad in (public/textures/buildings, CC0 from Poly Haven):
+ * how wide each is in metres, and its average colour (linear) */
+const CLAD: [string, number, number, number, number][] = [
+  ['grey_roof_01', 4.5, 0.107, 0.104, 0.094],
+  ['roof_slates_02', 3, 0.295, 0.253, 0.19],
+  ['grey_roof_tiles_02', 3, 0.193, 0.202, 0.198],
+  ['roof_09', 3.2, 0.255, 0.188, 0.127],
+  ['clay_roof_tiles_02', 2.8, 0.314, 0.083, 0.022],
+  ['box_profile_metal_sheet', 2, 0.145, 0.015, 0.005],
+  ['corrugated_iron_02', 2.7, 0.097, 0.096, 0.08],
+  ['bitumen', 12, 0.039, 0.033, 0.03],
+  ['tarred_gravel', 3, 0.048, 0.041, 0.033],
+  ['brick_wall_006', 3, 0.436, 0.191, 0.097],
+  ['red_brick_03', 1.2, 0.152, 0.097, 0.077],
+  ['brick_wall_10', 1.9, 0.064, 0.037, 0.026],
+  ['yellow_bricks', 1.6, 0.334, 0.277, 0.168],
+  ['white_stucco', 2, 0.685, 0.656, 0.635],
+  ['weathered_plank_siding', 1.57, 0.07, 0.044, 0.028],
+  ['concrete_wall_008', 2.7, 0.27, 0.24, 0.162],
+  ['rectangular_facade_tiles', 2, 0.096, 0.09, 0.076],
+];
 const VS = `#version 300 es
 precision highp float;
 layout(location = 0) in vec2 a_xy;
@@ -79,7 +106,7 @@ void main() {
 }`;
 
 /** sun shadows from the buildings' shadow map (4 filtered taps), fading out at its edge */
-const GLSL_SHADOW = `
+export const GLSL_SHADOW = `
 uniform highp sampler2DShadow u_shadow;
 uniform mat4 u_light;
 uniform int u_shadowOn;
@@ -96,9 +123,72 @@ float shadowAt(vec3 p) {
   return mix(s * 0.25, 1.0, smoothstep(0.85, 1.0, e));
 }`;
 
+const GLSL_STYLE = `
+// A building's facade: its wall, the grid of windows (fractions of a bay × floor), how deep
+// they're set in, the frames, the glass and what lights the rooms at night.
+struct Style {
+  vec3 wall; float wRough; float wMetal;
+  float floorH; float bayW; vec4 win; float reveal;
+  vec3 frame; float frameMetal; float mull;
+  vec3 tint; float f0; float trans; float curtain; float brick;
+  float litP; vec3 lamp; float byFloor; int clad; // (which photograph the wall is clad in: CLAD)
+};
+Style styleFor(int kind, float seed) {
+  Style st;
+  float r = fract(seed * 7.13), j = fract(seed * 3.77);
+  vec3 warmL = vec3(1.0, 0.7, 0.4), coolL = vec3(1.0, 0.94, 0.82);
+  st.wRough = 0.85; st.wMetal = 0.0; st.reveal = 0.15; st.frame = vec3(0.6); st.frameMetal = 0.0; st.mull = 1.0;
+  st.tint = vec3(1.0); st.f0 = 0.045; st.trans = 0.85; st.curtain = 0.0; st.brick = 0.0;
+  st.clad = -1;
+  st.litP = 0.35; st.lamp = coolL; st.byFloor = 1.0;
+  st.floorH = 3.7; st.bayW = 2.8; st.win = vec4(0.2, 0.8, 0.3, 0.86); st.wall = vec3(0.5);
+  if (kind == 0) {
+    // houses and low blocks: punched sash windows in brick, render or siding
+    st.floorH = 3.0; st.bayW = 3.4; st.win = vec4(0.3, 0.7, 0.32, 0.8); st.reveal = 0.12; st.mull = 2.0;
+    st.frame = vec3(0.7, 0.69, 0.66); st.litP = 0.42; st.lamp = warmL; st.byFloor = 0.0;
+    if (r < 0.3) { st.wall = mix(vec3(0.30, 0.10, 0.06), vec3(0.36, 0.17, 0.10), j); st.brick = 1.0; st.clad = j < 0.4 ? 9 : j < 0.8 ? 10 : 11; }
+    else if (r < 0.5) { st.wall = mix(vec3(0.42, 0.30, 0.17), vec3(0.50, 0.40, 0.26), j); st.brick = 1.0; st.clad = 12; }
+    else if (r < 0.8) { st.wall = mix(vec3(0.56, 0.52, 0.44), vec3(0.66, 0.63, 0.56), j); st.wRough = 0.9; st.clad = 13; }
+    else { st.wall = mix(vec3(0.36, 0.38, 0.40), vec3(0.50, 0.50, 0.48), j); st.wRough = 0.6; st.clad = 14; }
+  } else if (kind == 1) {
+    if (r < 0.3) {        // limestone, punched windows in bronze frames
+      st.wall = mix(vec3(0.48, 0.43, 0.34), vec3(0.60, 0.56, 0.47), j); st.reveal = 0.25; st.clad = 15;
+      st.frame = vec3(0.05, 0.045, 0.04); st.frameMetal = 1.0; st.mull = 2.0;
+    } else if (r < 0.55) { // brick loft, big steel windows
+      st.wall = mix(vec3(0.24, 0.10, 0.06), vec3(0.33, 0.16, 0.10), j); st.brick = 1.0; st.clad = j < 0.6 ? 10 : 11; st.floorH = 4.0; st.bayW = 3.0;
+      st.win = vec4(0.16, 0.84, 0.22, 0.88); st.reveal = 0.3; st.frame = vec3(0.04); st.mull = 3.0; st.lamp = warmL;
+    } else if (r < 0.8) { // concrete frame, ribbon windows
+      st.wall = mix(vec3(0.34, 0.33, 0.31), vec3(0.48, 0.47, 0.44), j); st.clad = 15; st.win = vec4(0.05, 0.95, 0.38, 0.92); st.reveal = 0.18;
+      st.frame = vec3(0.55, 0.56, 0.58); st.frameMetal = 1.0; st.mull = 2.0; st.bayW = 3.2;
+    } else {              // glass ribbons over panels
+      st.wall = mix(vec3(0.20, 0.21, 0.22), vec3(0.42, 0.42, 0.40), j); st.clad = 16; st.win = vec4(0.02, 0.98, 0.33, 0.96); st.reveal = 0.05;
+      st.tint = vec3(0.75, 0.88, 0.85); st.f0 = 0.08; st.trans = 0.6; st.frame = vec3(0.3); st.frameMetal = 1.0; st.bayW = 1.6;
+    }
+  } else {
+    st.floorH = 3.9; st.bayW = 1.5;
+    if (r < 0.35) {       // blue-green curtain wall
+      st.wall = vec3(0.5, 0.52, 0.55); st.wMetal = 1.0; st.wRough = 0.35; st.win = vec4(0.04, 0.96, 0.24, 1.0); st.reveal = 0.03; st.curtain = 1.0;
+      st.tint = mix(vec3(0.55, 0.72, 0.85), vec3(0.55, 0.8, 0.72), j); st.f0 = 0.13; st.trans = 0.45; st.frame = st.wall; st.frameMetal = 1.0;
+    } else if (r < 0.55) { // dark steel, bronze glass
+      st.wall = vec3(0.03, 0.03, 0.033); st.wRough = 0.45; st.bayW = 3.0; st.floorH = 3.8; st.win = vec4(0.1, 0.9, 0.2, 0.94);
+      st.reveal = 0.12; st.tint = vec3(0.6, 0.48, 0.34); st.f0 = 0.10; st.trans = 0.45; st.frame = vec3(0.04); st.frameMetal = 1.0; st.mull = 2.0;
+    } else if (r < 0.8) { // stone grid
+      st.wall = mix(vec3(0.46, 0.44, 0.40), vec3(0.62, 0.6, 0.55), j); st.clad = 16; st.bayW = 1.8; st.floorH = 3.5; st.win = vec4(0.16, 0.84, 0.28, 0.88);
+      st.reveal = 0.25; st.frame = vec3(0.3); st.frameMetal = 1.0;
+    } else {              // silver reflective glass
+      st.wall = vec3(0.6, 0.62, 0.64); st.wMetal = 1.0; st.wRough = 0.3; st.win = vec4(0.03, 0.97, 0.22, 1.0); st.reveal = 0.02; st.curtain = 1.0;
+      st.tint = vec3(0.8, 0.82, 0.84); st.f0 = 0.25; st.trans = 0.3; st.frame = st.wall; st.frameMetal = 1.0;
+    }
+  }
+  st.wall *= 0.8; // (weathered: real facades are darker than their swatches)
+  return st;
+}
+`;
+
 const FS = `#version 300 es
 precision highp float;
 precision highp sampler2DShadow;
+precision highp sampler2DArray;
 in vec3 v_pos;
 in vec3 v_n;
 in vec2 v_wall;
@@ -117,7 +207,19 @@ uniform mat4 u_flat;
 uniform float u_mpm;
 uniform sampler2D u_cap;  // the map as drawn under the buildings (imagery, night, sea), mipmapped
 uniform int u_capOk;
+uniform sampler2DArray u_cladA;  // colour · metalness
+uniform sampler2DArray u_cladB;  // facing x, y · roughness · crevices
+uniform int u_cladOk;            // a bit for each that's there
+const vec4 CLAD[${CLAD.length}] = vec4[](${CLAD.map((c) => `vec4(${[c[2], c[3], c[4], c[1]].map((v) => v.toFixed(3)).join()})`).join(',')});
+#ifdef DEFERRED
+layout(location = 0) out vec4 o_emit;  // its own light · 1
+// (o_nrm: facing · √F0, the glass's own where there is some · how much of it is glass)
+layout(location = 1) out vec4 o_sun;   // the sun's, unshadowed · roughness
+layout(location = 2) out vec4 o_alb;   // √ diffuse colour · crevices
+layout(location = 3) out vec4 o_nrm;   // which way it faces (octahedral) · √ reflectance
+#else
 out vec4 frag;
+#endif
 ${GLSL_PBR}
 ${GLSL_SHADOW}
 
@@ -167,67 +269,28 @@ vec4 capAt(vec3 p, float lod) {
 }
 float lumOf(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
 
-// A building's facade: its wall, the grid of windows (fractions of a bay × floor), how deep
-// they're set in, the frames, the glass and what lights the rooms at night.
-struct Style {
-  vec3 wall; float wRough; float wMetal;
-  float floorH; float bayW; vec4 win; float reveal;
-  vec3 frame; float frameMetal; float mull;
-  vec3 tint; float f0; float trans; float curtain; float brick;
-  float litP; vec3 lamp; float byFloor;
-};
-Style styleFor(int kind, float seed) {
-  Style st;
-  float r = fract(seed * 7.13), j = fract(seed * 3.77);
-  vec3 warmL = vec3(1.0, 0.7, 0.4), coolL = vec3(1.0, 0.94, 0.82);
-  st.wRough = 0.85; st.wMetal = 0.0; st.reveal = 0.15; st.frame = vec3(0.6); st.frameMetal = 0.0; st.mull = 1.0;
-  st.tint = vec3(1.0); st.f0 = 0.045; st.trans = 0.85; st.curtain = 0.0; st.brick = 0.0;
-  st.litP = 0.35; st.lamp = coolL; st.byFloor = 1.0;
-  st.floorH = 3.7; st.bayW = 2.8; st.win = vec4(0.2, 0.8, 0.3, 0.86); st.wall = vec3(0.5);
-  if (kind == 0) {
-    // houses and low blocks: punched sash windows in brick, render or siding
-    st.floorH = 3.0; st.bayW = 3.4; st.win = vec4(0.3, 0.7, 0.32, 0.8); st.reveal = 0.12; st.mull = 2.0;
-    st.frame = vec3(0.7, 0.69, 0.66); st.litP = 0.42; st.lamp = warmL; st.byFloor = 0.0;
-    if (r < 0.3) { st.wall = mix(vec3(0.30, 0.10, 0.06), vec3(0.36, 0.17, 0.10), j); st.brick = 1.0; }
-    else if (r < 0.5) { st.wall = mix(vec3(0.42, 0.30, 0.17), vec3(0.50, 0.40, 0.26), j); st.brick = 1.0; }
-    else if (r < 0.8) { st.wall = mix(vec3(0.56, 0.52, 0.44), vec3(0.66, 0.63, 0.56), j); st.wRough = 0.9; }
-    else { st.wall = mix(vec3(0.36, 0.38, 0.40), vec3(0.50, 0.50, 0.48), j); st.wRough = 0.6; }
-  } else if (kind == 1) {
-    if (r < 0.3) {        // limestone, punched windows in bronze frames
-      st.wall = mix(vec3(0.48, 0.43, 0.34), vec3(0.60, 0.56, 0.47), j); st.reveal = 0.25;
-      st.frame = vec3(0.05, 0.045, 0.04); st.frameMetal = 1.0; st.mull = 2.0;
-    } else if (r < 0.55) { // brick loft, big steel windows
-      st.wall = mix(vec3(0.24, 0.10, 0.06), vec3(0.33, 0.16, 0.10), j); st.brick = 1.0; st.floorH = 4.0; st.bayW = 3.0;
-      st.win = vec4(0.16, 0.84, 0.22, 0.88); st.reveal = 0.3; st.frame = vec3(0.04); st.mull = 3.0; st.lamp = warmL;
-    } else if (r < 0.8) { // concrete frame, ribbon windows
-      st.wall = mix(vec3(0.34, 0.33, 0.31), vec3(0.48, 0.47, 0.44), j); st.win = vec4(0.05, 0.95, 0.38, 0.92); st.reveal = 0.18;
-      st.frame = vec3(0.55, 0.56, 0.58); st.frameMetal = 1.0; st.mull = 2.0; st.bayW = 3.2;
-    } else {              // glass ribbons over panels
-      st.wall = mix(vec3(0.20, 0.21, 0.22), vec3(0.42, 0.42, 0.40), j); st.win = vec4(0.02, 0.98, 0.33, 0.96); st.reveal = 0.05;
-      st.tint = vec3(0.75, 0.88, 0.85); st.f0 = 0.08; st.trans = 0.6; st.frame = vec3(0.3); st.frameMetal = 1.0; st.bayW = 1.6;
-    }
-  } else {
-    st.floorH = 3.9; st.bayW = 1.5;
-    if (r < 0.35) {       // blue-green curtain wall
-      st.wall = vec3(0.5, 0.52, 0.55); st.wMetal = 1.0; st.wRough = 0.35; st.win = vec4(0.04, 0.96, 0.24, 1.0); st.reveal = 0.03; st.curtain = 1.0;
-      st.tint = mix(vec3(0.55, 0.72, 0.85), vec3(0.55, 0.8, 0.72), j); st.f0 = 0.13; st.trans = 0.45; st.frame = st.wall; st.frameMetal = 1.0;
-    } else if (r < 0.55) { // dark steel, bronze glass
-      st.wall = vec3(0.03, 0.03, 0.033); st.wRough = 0.45; st.bayW = 3.0; st.floorH = 3.8; st.win = vec4(0.1, 0.9, 0.2, 0.94);
-      st.reveal = 0.12; st.tint = vec3(0.6, 0.48, 0.34); st.f0 = 0.10; st.trans = 0.45; st.frame = vec3(0.04); st.frameMetal = 1.0; st.mull = 2.0;
-    } else if (r < 0.8) { // stone grid
-      st.wall = mix(vec3(0.46, 0.44, 0.40), vec3(0.62, 0.6, 0.55), j); st.bayW = 1.8; st.floorH = 3.5; st.win = vec4(0.16, 0.84, 0.28, 0.88);
-      st.reveal = 0.25; st.frame = vec3(0.3); st.frameMetal = 1.0;
-    } else {              // silver reflective glass
-      st.wall = vec3(0.6, 0.62, 0.64); st.wMetal = 1.0; st.wRough = 0.3; st.win = vec4(0.03, 0.97, 0.22, 1.0); st.reveal = 0.02; st.curtain = 1.0;
-      st.tint = vec3(0.8, 0.82, 0.84); st.f0 = 0.25; st.trans = 0.3; st.frame = st.wall; st.frameMetal = 1.0;
-    }
-  }
-  st.wall *= 0.8; // (weathered: real facades are darker than their swatches)
-  return st;
+${GLSL_STYLE}
+${GLSL_ROOMS}
+/** a photographed surface: its colour against its average, and everything else as it is */
+struct Clad { vec3 k; float metal; vec3 n; float rough; float ao; float on; };
+Clad cladAt(int i, vec2 uv, vec2 dx, vec2 dy) {
+  Clad c;
+  c.k = vec3(1.0); c.metal = 0.0; c.n = vec3(0.0, 0.0, 1.0); c.rough = 0.85; c.ao = 1.0; c.on = 0.0;
+  if (i < 0 || (u_cladOk >> i & 1) == 0) return c;
+  float s = 1.0 / CLAD[i].w;
+  vec4 a = textureGrad(u_cladA, vec3(uv * s, float(i)), dx * s, dy * s), b = textureGrad(u_cladB, vec3(uv * s, float(i)), dx * s, dy * s);
+  c.k = min(a.rgb / CLAD[i].rgb, vec3(4.0));
+  c.metal = a.a;
+  c.n = vec3(b.xy * 2.0 - 1.0, 0.0);
+  c.n.z = sqrt(max(0.05, 1.0 - dot(c.n.xy, c.n.xy)));
+  c.rough = b.z; c.ao = b.w; c.on = 1.0;
+  return c;
 }
-
 void main() {
+  float glass = 0.0, glassF = 0.04;
   int kind = int(v_info.x + 0.5);
+  bool pitched = kind > 3;
+  kind &= 3;
   float seed = v_info.y;
   float top = v_info.z;
   bool tagged = v_info.w > 0.5;
@@ -242,7 +305,11 @@ void main() {
     vec3 d = u_cam - v_pos;
     v = normalize(vec3(d.x, -d.y, d.z));
   }
-  bool roof = n.z > 0.5;
+  bool roof = n.z > 0.35;
+  // where on its photograph (metres), and how fast that changes
+  vec2 cuv = !roof ? vec2(v_wall.x, v_z) : pitched ? v_wall : v_roof;
+  vec2 cdx = dFdx(cuv), cdy = dFdy(cuv);
+  cuv += floor(vec2(fract(seed * 91.7), fract(seed * 57.3)) * 40.0);
   if (!roof && dot(n, v) < 0.0) n = -n; // (the inner face of a parapet)
   float sunVis = shadowAt(v_pos + vec3(n.x, -n.y, n.z) * u_sWorld * 1.5);
   float localVis = 1.0;
@@ -250,37 +317,35 @@ void main() {
   Material m;
   vec4 roofImg = vec4(0.0);
   if (roof) {
-    // membranes, gravel ballast, tar, the odd green roof; shingles on houses
-    float r = fract(seed * 5.31);
-    vec2 rp = v_roof;
-    float pfr = max(max(fwidth(rp.x), fwidth(rp.y)), 1e-4);
-    vec3 a;
-    float ro = 0.9;
-    if (kind == 0) {
-      a = r < 0.4 ? vec3(0.07, 0.07, 0.075) : r < 0.7 ? vec3(0.16, 0.09, 0.06) : vec3(0.13, 0.13, 0.14);
-      a *= mix(0.72, 1.0, fpulse(rp.y / 0.25, 0.0, 0.85, pfr / 0.25));
-      ro = 0.85;
-    } else if (r < 0.35) {
-      a = vec3(0.5, 0.5, 0.48);
-      a *= mix(0.86, 1.0, fpulse(rp.x / 1.8, 0.0, 0.97, pfr / 1.8));
-      ro = 0.55;
-    } else if (r < 0.7) {
-      a = vec3(0.28, 0.27, 0.25);
-      ro = 0.95;
-    } else if (r < 0.93) {
-      a = vec3(0.06, 0.06, 0.065);
-      ro = 0.7;
+    // pitched: shingles, slates, tiles or sheet metal; flat: tar, gravel, or a pale membrane
+    float r = fract(seed * 5.31), j = fract(seed * 23.9);
+    bool sheet = pitched && (n.z > 0.965 || r > 0.88);
+    int i = sheet ? (j < 0.55 ? 5 : 6) : pitched ? (r < 0.46 ? 0 : r < 0.56 ? 1 : r < 0.7 ? 2 : r < 0.8 ? 3 : 4) : r < 0.35 ? 13 : r < 0.68 ? 8 : 7;
+    vec3 a = CLAD[i].rgb;
+    if (sheet) {
+      float p = fract(seed * 41.3);
+      a = p < 0.3 ? vec3(0.42, 0.43, 0.44) : p < 0.5 ? vec3(0.23, 0.24, 0.25) : p < 0.65 ? vec3(0.2, 0.05, 0.035) : p < 0.8 ? vec3(0.06, 0.13, 0.09) : p < 0.9 ? vec3(0.07, 0.1, 0.16) : vec3(0.2, 0.15, 0.1);
+    } else if (pitched) a *= mix(0.7, 1.25, j) * mix(vec3(1.06, 1.0, 0.92), vec3(0.96, 1.0, 1.05), fract(seed * 3.9));
+    else if (i == 13) a *= 0.65;
+    else a *= 1.0 + 1.6 * j;
+    // in the tones the map has there: a flat roof is all but the one photographed from above,
+    // a pitched one keeps more of what it's made of
+    roofImg = capAt(vec3(v_pos.xy, v_gz), pitched ? 2.5 : 0.6 + 2.5 * smoothstep(30.0, 150.0, top));
+    vec3 ai = toLinear(roofImg.rgb) * 1.8;
+    float li = clamp(lumOf(ai), 0.03, 0.55), keep = pitched ? 0.4 : 0.75;
+    a = mix(a, mix(a * (li / max(lumOf(a), 1e-3)), ai / max(lumOf(ai), 1e-3) * li, pitched ? 0.35 : 0.7), keep * roofImg.w * day);
+    Clad c = cladAt(i, cuv, cdx, cdy);
+    float bl = vnoise(v_roof * 0.12 + seed * 9.0), stain = pitched ? 0.0 : smoothstep(0.62, 0.8, vnoise(v_roof * 0.05 + seed * 4.0));
+    m = mk(a * c.k * (0.88 + 0.24 * bl) * (1.0 - 0.25 * stain), clamp(c.rough + (sheet ? -0.08 : 0.0), 0.2, 1.0), max(c.metal, sheet && fract(seed * 41.3) < 0.5 ? 0.3 : 0.0));
+    m.ao = c.ao;
+    if (pitched) {
+      vec3 T = normalize(vec3(-n.y, n.x, 0.0));
+      n = normalize(T * c.n.x + cross(n, T) * c.n.y + n * c.n.z);
+      roofImg = vec4(0.0);
     } else {
-      a = vec3(0.07, 0.11, 0.045);
-      ro = 0.95;
+      n = normalize(vec3(c.n.xy, c.n.z));
+      roofImg.rgb *= pow(clamp(lumOf(c.k), 0.3, 2.0), 0.3);
     }
-    float bl = vnoise(rp * 0.12 + seed * 9.0), fine = vnoise(rp * 1.3 + seed * 3.0);
-    a *= (0.9 + 0.2 * bl) * (1.0 + (fine - 0.5) * 0.25 * (1.0 - smoothstep(0.1, 0.4, pfr)));
-    a *= 1.0 - 0.25 * smoothstep(0.62, 0.8, vnoise(rp * 0.05 + seed * 4.0)); // ponding stains
-    m = mk(a * 0.85, ro, 0.0);
-    // the roof as the satellite saw it (blurred a little more on towers, which lean in
-    // the imagery): our procedural roof is only the fallback
-    roofImg = capAt(vec3(v_pos.xy, v_gz), 0.6 + 2.5 * smoothstep(30.0, 150.0, top));
   } else {
     vec3 T = normalize(vec3(v_n.y, -v_n.x, 0.0)); // along the wall (u grows this way)
     vec3 N = normalize(vec3(n.xy, 0.0));
@@ -321,14 +386,11 @@ void main() {
     float streak = vnoise(vec2(u * 1.3, z * 0.03) + seed * 17.0);
     vec3 wallA = st.wall * (0.88 + 0.24 * big) * (1.0 - 0.16 * (streak - 0.5) * (1.0 - smoothstep(0.3, 0.6, pf)))
       * mix(0.72, 1.0, smoothstep(0.0, 2.5, z));
-    if (st.brick > 0.5) {
-      float by = z / 0.077;
-      float bx = u / 0.23 + 0.5 * mod(floor(by), 2.0);
-      float brk = fpulse(by, 0.0, 0.86, pfz / 0.077) * fpulse(bx, 0.0, 0.93, pfu / 0.23);
-      float bk = 1.0 - smoothstep(0.015, 0.04, pf);
-      wallA *= mix(1.3, 0.96 + 0.3 * (h1(floor(vec2(bx, by)) + seed * 7.0) - 0.5) * bk, brk); // mortar lighter
-    }
-    Material wallM = mk(wallA, st.wRough, st.wMetal);
+    Clad clad = cladAt(st.clad, cuv, cdx, cdy);
+    // (dark mortar and pale bricks average to the wall's own colour)
+    wallA *= mix(vec3(1.0), clad.k, 0.85);
+    Material wallM = mk(wallA, mix(st.wRough, clad.rough, clad.on), max(st.wMetal, clad.metal));
+    wallM.ao = clad.ao;
 
     // shopfronts along the street, then the floors
     bool store = kind > 0 && top > 10.0;
@@ -351,15 +413,18 @@ void main() {
     float wxx = fpulse(cx, rc.x, rc.y, pfu / cw), wyy = fpulse(cy, rc.z, rc.w, pfz / ch);
     float win = wxx * wyy;
     float par = 1.0 + 0.1 * mod(floor(seed * 65535.0 + 0.5), 5.0);
-    bool parapet = z > top + 0.02;
+    if (kind == 0 && !pitched) par *= 0.5;
+    bool parapet = z > top + 0.02 && !pitched;
     bool crown = kind == 2 && top > 60.0 && z > top - 4.0 && !parapet;
     if (len < 1.5 || z > top - 0.5 || z < 0.3) win = 0.0;
 
+    float gk = 1.0, spandrel = 0.0; // how much of a window, and of what's between them, is glass
     // between the windows: wall, or on a curtain wall the spandrel glass and the mullions
     if (st.curtain > 0.5 && !ground && !parapet && !crown) {
       Material sp = mk(st.tint * 0.1, 0.12, 0.0);
       sp.f0 = vec3(st.f0) * 0.9;
-      wallM = mixMat(wallM, sp, clamp(wxx * (1.0 - wyy) / max(1.0 - win, 1e-3), 0.0, 1.0));
+      spandrel = clamp(wxx * (1.0 - wyy) / max(1.0 - win, 1e-3), 0.0, 1.0);
+      wallM = mixMat(wallM, sp, spandrel);
     }
     if (parapet) {
       wallM.albedo *= 1.05;
@@ -373,12 +438,18 @@ void main() {
     // the window: glass, with the room behind it
     float cellPx = min(cw, ch) / pf;
     float cellK = smoothstep(3.0, 6.0, cellPx);
-    float rl = h1(cid * 1.37 + seed * 17.0);
+    // (narrow panes: a few to a room)
+    float wide = cw < 2.2 ? 3.0 : cw < 2.9 ? 2.0 : 1.0;
+    vec2 rid = vec2(floor(cid.x / wide), cid.y);
+    int what = ground ? 2 : kind == 0 || (kind == 1 && fract(seed * 23.7) < 0.45) ? 0 : 1;
+    float rl = h1(rid * 1.37 + seed * 17.0);
     float lit = st.byFloor > 0.5 ? step(h1(vec2(cid.y, seed * 37.0)), litP * 1.3) * step(0.18, rl) : step(rl, litP);
     if (ground) lit = step(rl, 0.8);
     float NoV = max(dot(n, v), 1e-3);
     float Fg = st.f0 + (1.0 - st.f0) * pow(1.0 - NoV, 5.0);
-    float roomV = 0.6 + 0.8 * h1(cid + seed * 3.3);
+    float roomV = 0.5 + 0.9 * h1(rid + seed * 3.3);
+    st.lamp = mix(st.lamp, bulbOf(what, fract(seed * 77.7)), 0.4 * (1.0 - cellK));
+    st.lamp = mix(st.lamp, bulbOf(what, st.byFloor > 0.5 && !ground ? h1(vec2(cid.y, seed * 91.0)) : h1(rid * 2.9 + seed * 5.0)), cellK * 0.8);
     vec3 dayIn = vec3(0.022, 0.021, 0.02) * day;
     vec3 litIn = st.lamp * 0.4;
     vec3 glassF0 = vec3(st.f0) * mix(vec3(1.0), st.tint, 0.5);
@@ -407,6 +478,7 @@ void main() {
         // the reveal: jambs, sill and head, in the wall's material
         near = wallM;
         near.ao = 0.7;
+        gk = 1.0 - nearK;
         vec3 rn = ox > oy ? (q.x < rm.x ? T : -T) : (q.y < rm.z ? vec3(0.0, 0.0, 1.0) : vec3(0.0, 0.0, -1.0));
         if (nearK * win > 0.5) n = rn;
       } else {
@@ -417,35 +489,17 @@ void main() {
           localVis = mix(1.0, step(rm.x, o.x) * step(o.x, rm.y) * step(rm.z, o.y) * step(o.y, rm.w), nearK * win);
         }
         // the room: a box behind the glass, traced (interior mapping)
-        float D = 4.0 + 4.0 * h1(cid + seed * 5.1);
         float ceilH = ch - 0.35;
-        float tx = dt.x > 0.0 ? (cw - q.x) / dt.x : dt.x < 0.0 ? -q.x / dt.x : 1e5;
-        float ty = dt.y > 0.0 ? (ceilH - q.y) / dt.y : dt.y < 0.0 ? -q.y / dt.y : 1e5;
-        float tz = D / dz;
-        float t = min(min(tx, ty), tz);
-        vec3 hp = vec3(q + t * dt.xy, t * dz);
-        vec3 ia;
-        float iE = 0.0;
-        if (t == ty && dt.y > 0.0) {
-          ia = vec3(0.62);
-          iE = step(0.6, fract(hp.x / 1.2 + 0.3)) * step(0.6, fract(hp.z / 1.2)); // light panels
-        } else if (t == ty) {
-          ia = vec3(0.16, 0.13, 0.11) * (0.7 + 0.6 * h1(cid * 2.1 + seed));
-        } else if (t == tx) {
-          ia = vec3(0.5, 0.48, 0.44) * (0.8 + 0.4 * h1(cid + 0.7));
-        } else {
-          ia = vec3(0.42, 0.41, 0.39) * (0.6 + 0.8 * h1(cid + 0.3));
-          if (hp.y < 0.9) ia *= 0.45; // desks and sofas along the back wall
-        }
-        vec3 room = ia * (vec3(0.06, 0.057, 0.054) * day * exp(-hp.z * 0.15) + st.lamp * lit * night * 0.7 * roomV)
-          + st.lamp * iE * lit * night * 1.4;
+        vec2 rq = vec2(q.x + (cid.x - rid.x * wide) * cw, q.y);
+        vec3 ph = roomLook(rq, vec2(cw * wide, ceilH), vec3(dt.xy, dz), roomFor(what, h1(rid * 3.1 + seed * 11.0)), pf);
+        vec3 room = ph * (vec3(0.016, 0.0155, 0.015) * day + st.lamp * lit * night * 0.42 * roomV);
         // blinds, partly drawn
         float hasB = step(h1(cid * 3.7 + seed), 0.4);
         float bl = (0.15 + 0.75 * h1(cid * 5.3 + seed)) * (rm.w - rm.z);
         float blind = hasB * step(rm.w - bl, q.y);
         near = mk(vec3(0.55, 0.52, 0.46) * st.trans * blind, 0.04 + 0.03 * h1(cid), 0.0);
         near.f0 = glassF0;
-        near.emit = (room * (1.0 - blind) + st.lamp * 0.12 * lit * night * blind) * tr;
+        near.emit = (room * (1.0 - blind) + st.lamp * 0.14 * lit * night * blind) * tr;
         // frames and glazing bars
         float edge = min(min(q.x - rm.x, rm.y - q.x), min(q.y - rm.z, rm.w - q.y));
         float mx = (q.x - rm.x) / (rm.y - rm.x) * mullN;
@@ -453,12 +507,31 @@ void main() {
         float fW = 0.055;
         float fr = 1.0 - smoothstep(fW - pf, fW + pf, min(edge, dm));
         near = mixMat(near, mk(frameC, 0.4, st.frameMetal), fr);
+        gk = 1.0 - fr * nearK;
       }
       openM = mixMat(openM, near, nearK);
     }
     m = mixMat(wallM, openM, win);
+    if (win < 0.5 && !parapet && !crown) n = normalize(T * clad.n.x * (dot(n, N) < 0.0 ? -1.0 : 1.0) + vec3(0.0, 0.0, 1.0) * clad.n.y + n * clad.n.z);
+#ifdef DEFERRED
+    glass = win * gk + (1.0 - win) * spandrel;
+    // (coated, as city glass mostly is: clearer mirrors than bare panes)
+    glassF = min(st.f0 * 2.0 + 0.09, 0.55);
+#else
     m.ao *= mix(0.5, 1.0, smoothstep(0.0, 3.0, z)) * mix(0.82, 1.0, smoothstep(0.0, 18.0, z));
+#endif
   }
+#ifdef DEFERRED
+  // (the light arriving is worked out by src/render/SceneLight.ts)
+  vec3 F0 = mix(m.f0, m.albedo, m.metal);
+  float f0 = glass > 0.004 ? glassF : max(F0.r, max(F0.g, F0.b));
+  vec3 q = n / (abs(n.x) + abs(n.y) + abs(n.z));
+  if (q.z < 0.0) q.xy = (1.0 - abs(q.yx)) * vec2(q.x < 0.0 ? -1.0 : 1.0, q.y < 0.0 ? -1.0 : 1.0);
+  o_emit = vec4(m.emit, 1.0);
+  o_sun = vec4(pbrSunlit(m, n, v, u_sun) * localVis, m.rough);
+  o_alb = vec4(sqrt(clamp(m.albedo * (1.0 - m.metal), 0.0, 1.0)), m.ao);
+  o_nrm = vec4(q.xy * 0.5 + 0.5, sqrt(clamp(f0, 0.0, 1.0)), glass);
+#else
   pbrSunVis = sunVis * localVis;
   vec3 c = pbrShade(m, n, v, u_sun);
   // exposure: the buildings sit on satellite imagery, which is photographed darker than
@@ -478,6 +551,34 @@ void main() {
     col = mix(col, pbrDisplay(u_haze), fog * 0.6 * (1.0 - roofImg.w)); // (the imagery has its own)
   }
   frag = vec4(col, 1.0);
+#endif
+}`;
+
+/** from straight above, for the traced light: how high the building and its ground are (m), and its walls' colour */
+const FS_TOP = `#version 300 es
+precision highp float;
+in vec3 v_pos;
+flat in vec4 v_info;
+flat in vec3 v_col;
+in float v_gz;
+uniform float u_mpmC;
+layout(location = 0) out vec4 o_h;
+layout(location = 1) out vec4 o_wall;  // √ colour · 0.6 masonry, 1 glass
+layout(location = 2) out vec4 o_glow;  // √ what its windows send out by night, on the whole
+${GLSL_STYLE}
+void main() {
+  int kind = int(v_info.x + 0.5);
+  kind &= 3;
+  float pickK = fract(v_info.y * 13.71);
+  if (kind == 2 && pickK < 0.4) kind = 1;
+  else if (kind == 1 && pickK < 0.18) kind = 2;
+  Style st = styleFor(kind, v_info.y);
+  // (as much of the wall as isn't window; a glass tower throws back little but reflections)
+  vec3 c = mix(st.wall * (st.wMetal > 0.5 ? 0.25 : 0.7), st.tint * 0.08, st.curtain * 0.6);
+  if (v_info.w > 0.5) c = mix(c, pow(v_col, vec3(2.2)), 0.4);
+  o_h = vec4(v_pos.z / u_mpmC, v_gz / u_mpmC, 0.0, 1.0);
+  o_wall = vec4(sqrt(clamp(c, 0.0, 1.0)), st.curtain > 0.5 ? 1.0 : 0.6);
+  o_glow = vec4(sqrt(st.lamp * st.litP * 0.16), 1.0);
 }`;
 
 /** the shadow map: depth only */
@@ -523,6 +624,7 @@ in vec2 v_uv;
 uniform sampler2D u_col;
 uniform highp sampler2D u_dep;
 uniform vec2 u_size;
+uniform int u_wide;   // averaged over frames: its edges reach a pixel further
 uniform int u_pass;   // 0: the buildings (with depth), 1: the shadows on the ground (blended only)
 out vec4 frag;
 void main() {
@@ -533,13 +635,24 @@ void main() {
   ivec2 i = ivec2(floor(p));
   ivec2 mx = ivec2(u_size) - 1;
   float d = 1.0;
-  for (int y = 0; y < 2; y++)
-    for (int x = 0; x < 2; x++) d = min(d, texelFetch(u_dep, clamp(i + ivec2(x, y), ivec2(0), mx), 0).r);
+  for (int y = -u_wide; y < 2 + u_wide; y++)
+    for (int x = -u_wide; x < 2 + u_wide; x++) d = min(d, texelFetch(u_dep, clamp(i + ivec2(x, y), ivec2(0), mx), 0).r);
   // (shadow-only pixels: as if a third nearer, so the grid they're drawn on, which only
-  // approximates MapLibre's terrain mesh, still shows where it dips a little under it)
-  gl_FragDepth = u_pass == 1 ? d - 0.5 * (1.0 - d) : d;
+  // approximates MapLibre's terrain mesh, still shows where it dips a little under it. Not the buildings' own soft edges, which
+  // have colour: they'd show through hills)
+  gl_FragDepth = u_pass == 1 && max(c.r, max(c.g, c.b)) < 0.004 ? d - 0.5 * (1.0 - d) : d;
   frag = c;
 }`;
+
+/** the buildings' surfaces on screen (see DEFERRED in FS) and their depth */
+export interface Materials {
+  tex: WebGLTexture[];
+  depth: WebGLTexture;
+  /** the depth range they were drawn with */
+  range: [number, number];
+  w: number;
+  h: number;
+}
 
 interface Tile {
   key: string;
@@ -594,17 +707,47 @@ export class BuildingLayer implements CustomLayerInterface {
   /** render scale ceiling (graphics tier); the upscaler goes below it as needed */
   maxScale = 1;
   minScale = 0.5;
+  /** averaged over frames, each drawn a little to one side (see Temporal.ts) */
+  temporal = false;
+  /** the average, where this layer does its own lighting */
+  private calm: Temporal | null = null;
   /** tiles kept in memory, and drawn at most */
   maxTiles = 64;
 
+  /**
+   * Draw only the buildings' materials, for src/render/SceneLight.ts to light (it comes
+   * right after this layer), instead of lighting them here.
+   */
+  deferred: () => boolean = () => false;
+  /** what that drew this frame: taken by the light, which clears it */
+  materials: Materials | null = null;
+  /** trees and the like, drawn along with the buildings (or without them) */
+  plants: Plants | null = null;
+  /** whole photographed cities, in place of both */
+  photo: PhotoTiles | null = null;
+  private version = 0;
+  /** changes with what's standing (new tiles, new ground under them) */
+  get standing(): string {
+    return `${this.visible ? this.version : -1},${this.plants?.on ? this.plants.version : -1},${this.photo?.on ? this.photo.ground.toFixed(1) : -1}`;
+  }
+  /** anything at all to draw */
+  private get some(): boolean {
+    return this.visible || !!this.plants?.on || !!this.photo?.on;
+  }
+  /** the vector tiles' address, once known */
+  get tilesUrl(): string | null {
+    return this.templateUrl;
+  }
+
   /** the buildings' own picture as last drawn, see-through where there are none */
   get cover(): WebGLTexture | undefined {
-    return this.visible && (this.map?.getZoom() ?? 0) >= 13.4 ? (this.tCol ?? undefined) : undefined;
+    return this.some && (this.map?.getZoom() ?? 0) >= 13.4 ? ((this.matOn ? this.mat?.tex[0] : this.tCol) ?? undefined) : undefined;
   }
 
   /** nothing still on its way */
   get ready(): boolean {
-    return !this.visible || !this.pending.size;
+    if (this.photo?.on && !this.photo.ready) return false;
+    return (!this.visible || !this.pending.size) && ((this.map?.getZoom() ?? 0) < 13.4 || (this.plants?.ready ?? true));
   }
 
   private map: MlMap | null = null;
@@ -638,6 +781,12 @@ export class BuildingLayer implements CustomLayerInterface {
   private depthProg: WebGLProgram | null = null;
   private groundProg: WebGLProgram | null = null;
   private sFbo: WebGLFramebuffer | null = null;
+  private matProg: WebGLProgram | null = null;
+  private matFbo: WebGLFramebuffer | null = null;
+  private mat: Materials | null = null;
+  private matOn = false;
+  private topProg: WebGLProgram | null = null;
+  private shown: Tile[] = [];
   private sTex: WebGLTexture | null = null;
   private sAt = 0;
   private sKey = '';
@@ -714,14 +863,72 @@ export class BuildingLayer implements CustomLayerInterface {
         w.onmessage = (e: MessageEvent<BuildResult>) => this.onBuilt(e.data);
         this.workers.push(w);
       }
+    this.plants?.attach(g, () => map.triggerRepaint());
+    this.photo?.attach(g, () => map.triggerRepaint());
     map.on('sourcedata', this.onSource);
     map.on('moveend', this.sharpen);
   }
 
+  /** how large the photographs of walls and roofs are kept */
+  cladSize = 512;
+  private clad: WebGLTexture[] = [];
+  private cladIs = 0;
+  private cladOk = 0;
+  private cladder: Worker | null = null;
+  private loadClad(g: WebGL2RenderingContext) {
+    const S = this.cladSize, lv = Math.log2(S) + 1;
+    const aniso = g.getExtension('EXT_texture_filter_anisotropic');
+    this.dropClad(g);
+    this.cladIs = S;
+    this.clad = [g.SRGB8_ALPHA8, g.RGBA8].map((f) => {
+      const t = g.createTexture()!;
+      g.bindTexture(g.TEXTURE_2D_ARRAY, t);
+      g.texStorage3D(g.TEXTURE_2D_ARRAY, lv, f, S, S, CLAD.length);
+      g.texParameteri(g.TEXTURE_2D_ARRAY, g.TEXTURE_MIN_FILTER, g.LINEAR_MIPMAP_LINEAR);
+      if (aniso) g.texParameterf(g.TEXTURE_2D_ARRAY, aniso.TEXTURE_MAX_ANISOTROPY_EXT, 8);
+      return t;
+    });
+    g.bindTexture(g.TEXTURE_2D_ARRAY, null);
+    const w = (this.cladder = new Worker(new URL('../buildings/materials.worker.ts', import.meta.url), { type: 'module' }));
+    const got: MaterialResult[] = [];
+    w.onmessage = (e: MessageEvent<MaterialResult>) => {
+      if (this.cladder !== w) return;
+      got.push(e.data);
+      if (got.length < CLAD.length) return;
+      // all at once: their smaller copies are made once
+      w.terminate();
+      this.cladder = null;
+      g.activeTexture(g.TEXTURE0);
+      this.clad.forEach((t, k) => {
+        g.bindTexture(g.TEXTURE_2D_ARRAY, t);
+        for (const r of got) {
+          const d = k ? r.b : r.a;
+          if (d) g.texSubImage3D(g.TEXTURE_2D_ARRAY, 0, 0, 0, r.i, S, S, 1, g.RGBA, g.UNSIGNED_BYTE, d);
+          if (d && k) this.cladOk |= 1 << r.i;
+        }
+        g.generateMipmap(g.TEXTURE_2D_ARRAY);
+      });
+      g.bindTexture(g.TEXTURE_2D_ARRAY, null);
+      this.map?.triggerRepaint();
+    };
+    CLAD.forEach(([name], i) => w.postMessage({ i, url: new URL(`textures/buildings/${name}.webp`, document.baseURI).href, size: S } satisfies MaterialRequest));
+  }
+  private dropClad(g: WebGL2RenderingContext) {
+    this.cladder?.terminate();
+    this.cladder = null;
+    for (const t of this.clad) g.deleteTexture(t);
+    this.clad = [];
+    this.cladIs = this.cladOk = 0;
+  }
+
   onRemove(map: MlMap) {
+    this.calm?.free();
+    this.calm = null;
     map.off('sourcedata', this.onSource);
     map.off('moveend', this.sharpen);
     const g = this.gl;
+    this.plants?.detach();
+    this.photo?.detach();
     if (g) {
       for (const t of this.tiles.values()) this.free(t);
       for (const t of [this.tCol, this.tDep, this.zeroElev]) if (t) g.deleteTexture(t);
@@ -734,7 +941,12 @@ export class BuildingLayer implements CustomLayerInterface {
       if (this.gVao) g.deleteVertexArray(this.gVao);
       for (const b of this.gBufs) g.deleteBuffer(b);
       if (this.cap) g.deleteTexture(this.cap);
+      for (const p of [this.matProg, this.topProg]) if (p) g.deleteProgram(p);
+      this.dropMaterials(g);
+      this.dropClad(g);
     }
+    this.matProg = this.topProg = null;
+    this.shown = [];
     this.tiles.clear();
     this.pending.clear();
     this.locs.clear();
@@ -829,6 +1041,7 @@ export class BuildingLayer implements CustomLayerInterface {
     t.extent = r.extent!;
     t.centroids = r.centroids;
     t.state = 'ready';
+    this.version++;
     this.map?.triggerRepaint();
   }
 
@@ -924,6 +1137,7 @@ export class BuildingLayer implements CustomLayerInterface {
       g.texImage2D(g.TEXTURE_2D, 0, g.R32F, ELEV_W, rows, 0, g.RED, g.FLOAT, t.elevData);
       setNearest(g);
       t.elevGen = this.demGen;
+      this.version++;
       t.elevData = undefined;
       t.elevI = 0;
     }
@@ -949,6 +1163,72 @@ export class BuildingLayer implements CustomLayerInterface {
     g.framebufferTexture2D(g.FRAMEBUFFER, g.COLOR_ATTACHMENT0, g.TEXTURE_2D, this.tCol, 0);
     g.framebufferTexture2D(g.FRAMEBUFFER, g.DEPTH_ATTACHMENT, g.TEXTURE_2D, this.tDep, 0);
     g.bindFramebuffer(g.FRAMEBUFFER, prev);
+    g.bindTexture(g.TEXTURE_2D, null);
+  }
+
+  private dropMaterials(g: WebGL2RenderingContext) {
+    for (const t of this.mat ? [...this.mat.tex, this.mat.depth] : []) g.deleteTexture(t);
+    if (this.matFbo) g.deleteFramebuffer(this.matFbo);
+    this.mat = this.matFbo = null;
+  }
+
+  private ensureMaterials(g: WebGL2RenderingContext, w: number, h: number): Materials {
+    if (this.mat?.w === w && this.mat.h === h) return this.mat;
+    this.dropMaterials(g);
+    const make = (f: number, fmt: number, type: number, filter: number) => {
+      const t = g.createTexture()!;
+      g.bindTexture(g.TEXTURE_2D, t);
+      g.texImage2D(g.TEXTURE_2D, 0, f, w, h, 0, fmt, type, null);
+      setNearest(g);
+      g.texParameteri(g.TEXTURE_2D, g.TEXTURE_MIN_FILTER, filter);
+      g.texParameteri(g.TEXTURE_2D, g.TEXTURE_MAG_FILTER, filter);
+      return t;
+    };
+    const tex = [
+      make(g.RGBA16F, g.RGBA, g.HALF_FLOAT, g.LINEAR), make(g.RGBA16F, g.RGBA, g.HALF_FLOAT, g.LINEAR),
+      make(g.RGBA8, g.RGBA, g.UNSIGNED_BYTE, g.LINEAR), make(g.RGBA8, g.RGBA, g.UNSIGNED_BYTE, g.NEAREST),
+    ];
+    const depth = make(g.DEPTH_COMPONENT24, g.DEPTH_COMPONENT, g.UNSIGNED_INT, g.NEAREST);
+    this.matFbo = g.createFramebuffer();
+    g.bindFramebuffer(g.FRAMEBUFFER, this.matFbo);
+    tex.forEach((t, i) => g.framebufferTexture2D(g.FRAMEBUFFER, g.COLOR_ATTACHMENT0 + i, g.TEXTURE_2D, t, 0));
+    g.framebufferTexture2D(g.FRAMEBUFFER, g.DEPTH_ATTACHMENT, g.TEXTURE_2D, depth, 0);
+    g.drawBuffers(tex.map((_, i) => g.COLOR_ATTACHMENT0 + i));
+    g.bindTexture(g.TEXTURE_2D, null);
+    return (this.mat = { tex, depth, range: [0, 1], w, h });
+  }
+
+  /**
+   * Draw what's standing from above, into the caller's height and colour targets. `m`:
+   * (mercator − origin) → clip; `size`: which buildings (LOD_SIZES), 2 for all.
+   */
+  drawTop(g: WebGL2RenderingContext, m: ArrayLike<number>, origin: [number, number], mpmC: number, size: 0 | 1 | 2) {
+    const map = this.map;
+    if (!map || !this.visible || map.getZoom() < 13.4 || !this.shown.length) return;
+    const p = (this.topProg ??= program(g, VS, FS_TOP));
+    const U = (n: string) => this.loc(p, n);
+    const terrain = !!map.getTerrain();
+    g.useProgram(p);
+    g.uniformMatrix4fv(U('u_flat'), false, new Float32Array(m));
+    g.uniform1f(U('u_hk'), smooth(13.5, 14.5, map.getZoom()));
+    g.uniform1i(U('u_terrain'), terrain ? 1 : 0);
+    g.uniform1f(U('u_mpmC'), mpmC);
+    g.uniform1i(U('u_elev'), 0);
+    g.activeTexture(g.TEXTURE0);
+    const n = 2 ** TZ;
+    for (const t of this.shown) {
+      if (t.state !== 'ready' || !t.vao || !t.lods[size] || (terrain && !t.elev)) continue;
+      const tx = t.x / n - origin[0], ty = t.y / n - origin[1];
+      if (outside(m, [[tx, ty, 0], [tx + 1 / n, ty, 0], [tx, ty + 1 / n, 0], [tx + 1 / n, ty + 1 / n, 0]])) continue;
+      g.uniform2f(U('u_tile'), tx, ty);
+      g.uniform1f(U('u_tscale'), 1 / n / t.extent);
+      g.uniform1f(U('u_mpm'), tileMpm(t.y));
+      g.uniform1f(U('u_mpu'), 1);
+      g.bindTexture(g.TEXTURE_2D, terrain && t.elev ? t.elev : this.zeroElev);
+      g.bindVertexArray(t.vao);
+      g.drawElements(g.TRIANGLES, t.lods[size], g.UNSIGNED_INT, 0);
+    }
+    g.bindVertexArray(null);
     g.bindTexture(g.TEXTURE_2D, null);
   }
 
@@ -993,7 +1273,9 @@ export class BuildingLayer implements CustomLayerInterface {
     const L = [r[0] / Rm, u[0] / Rm, f[0] / D, 0, r[1] / Rm, u[1] / Rm, f[1] / D, 0, r[2] / Rm, u[2] / Rm, f[2] / D, 0, tx / Rm, ty / Rm, tz / D, 1];
     const ready = list.filter((t) => t.state === 'ready' && t.vao && (!terrain || t.elev));
     const view = `${kr},${ku},${s.map((x) => x.toFixed(4))},${hk.toFixed(3)},${S},${Rm},${terrain}`;
-    const data = `${ready.length},${ready.reduce((a, t) => a + t.elevGen, 0)},${this.demGen}`;
+    // (what stands beside the view shades it too)
+    const round = this.photo?.on ? this.photo.cover(ALONE, Math.round(O[0] / (Rm / 4)) * (Rm / 4), Math.round(O[1] / (Rm / 4)) * (Rm / 4), Rm * 1.6, Math.max(8, (Rmeters / S) * 6)) : '';
+    const data = `${round},${this.standing},${ready.length},${ready.reduce((a, t) => a + t.elevGen, 0)},${this.demGen}`;
     const out = { L, texel, Rm, C };
     if (view === this.sKey && data === this.sData) return out;
     // (tiles still streaming in: redraw for them at most 4× a second)
@@ -1043,6 +1325,9 @@ export class BuildingLayer implements CustomLayerInterface {
     }
     g.bindVertexArray(null);
     g.bindTexture(g.TEXTURE_2D, null);
+    this.plants?.drawShadow(g, L, O, s, zoom, this.map?.getTerrain()?.exaggeration ?? 1);
+    if (this.photo?.on) this.photo.drawShadow(g, L, O, mpmC);
+    g.activeTexture(g.TEXTURE0);
     g.disable(g.POLYGON_OFFSET_FILL);
     g.depthRange(dr[0], dr[1]);
     return out;
@@ -1096,10 +1381,11 @@ export class BuildingLayer implements CustomLayerInterface {
   render(gl: WebGLRenderingContext | WebGL2RenderingContext, args: CustomRenderMethodInput) {
     const g = gl as WebGL2RenderingContext;
     const map = this.map;
-    if (!map || !this.prog || !this.comp || !this.visible) return;
+    if (!map || !this.prog || !this.comp || !this.some) return;
     const zoom = map.getZoom();
-    if (zoom < 13.4 || !this.templateUrl) {
-      if (!this.templateUrl) void this.template.then(() => map.triggerRepaint());
+    const photo = this.photo?.on ? this.photo : null;
+    if (photo ? zoom < 9 : zoom < 13.4 || !this.templateUrl) {
+      if (!photo && !this.templateUrl) void this.template.then(() => map.triggerRepaint());
       return;
     }
     const gv = globeView(args);
@@ -1117,10 +1403,10 @@ export class BuildingLayer implements CustomLayerInterface {
     const scale = Math.max(this.minScale, this.scale * (map.isMoving() ? 0.75 : 1));
 
     // the tiles: what's wanted, requested if missing; old ones dropped past the budget
-    const want = this.wanted(map, gv.flat);
+    const want = this.visible || photo || this.plants?.on ? this.wanted(map, gv.flat) : [];
     let inflight = this.pending.size;
     const list: Tile[] = [];
-    for (const w of want) {
+    for (const w of this.visible ? want : []) {
       const key = `${w.x}/${w.y}`;
       let t = this.tiles.get(key);
       if (!t && inflight < 8) {
@@ -1152,12 +1438,13 @@ export class BuildingLayer implements CustomLayerInterface {
     }
     const terrain = !!map.getTerrain();
     // (with terrain a tile shows once its buildings know their ground)
+    this.plants?.prepare(want, Math.max(2.5, 7 * 2 ** (15 - zoom)), terrain);
     if (terrain) this.updateElevation(map, list, performance.now() + 1.5);
 
     // frame: (mercator − origin) → clip, origin at the view centre (double precision)
     const c = map.getCenter();
     const ox = tileX(c.lng) / 2 ** TZ, oy = tileY(c.lat) / 2 ** TZ;
-    const flat = mul(gv.flat, [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, ox, oy, 0, 1]);
+    const steady = mul(gv.flat, [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, ox, oy, 0, 1]), flat = steady.slice();
     const cam = eyeOf(flat);
     const hk = smooth(13.5, 14.5, zoom);
     const mpmC = 1 / (EARTH * Math.cos((c.lat * Math.PI) / 180));
@@ -1168,18 +1455,34 @@ export class BuildingLayer implements CustomLayerInterface {
     const haze = hazeColor(s);
 
     const vp = g.getParameter(g.VIEWPORT) as Int32Array;
+    photo?.prepare(steady, [ox, oy], mpmC, vp[3]);
+    photo?.lights.prepare(g, want, s[2], () => map.triggerRepaint());
     const prevFb = g.getParameter(g.FRAMEBUFFER_BINDING) as WebGLFramebuffer | null;
-    const shadows = this.shadowSize > 0 && s[2] > -0.01 && !!this.depthProg;
+    const deferred = this.deferred();
+    const w = Math.max(16, Math.round(vp[2] * scale)), h = Math.max(16, Math.round(vp[3] * scale));
+    if (this.visible && this.cladIs !== this.cladSize) this.loadClad(g);
+    if (this.temporal) {
+      const [jx, jy] = jitterAt(this.frame);
+      for (let i = 0; i < 16; i += 4) {
+        flat[i] += ((jx * 2) / w) * flat[i + 3];
+        flat[i + 1] += ((jy * 2) / h) * flat[i + 3];
+      }
+    }
+    this.matOn = deferred;
+    if (!deferred && this.mat) this.dropMaterials(g);
+    this.shown = list;
+    const shadows = !deferred && this.shadowSize > 0 && s[2] > -0.01 && !!this.depthProg;
     const sh = shadows ? this.renderShadow(g, list, [ox, oy], czM, s, zoom, mpmC, hk, terrain) : null;
 
     // the buildings go to their own colour + depth target (at `scale`), then onto the map
-    const w = Math.max(16, Math.round(vp[2] * scale)), h = Math.max(16, Math.round(vp[3] * scale));
-    this.ensureTargets(g, w, h);
-    g.bindFramebuffer(g.FRAMEBUFFER, this.fbo);
+    const mat = deferred ? this.ensureMaterials(g, w, h) : null;
+    if (mat) mat.range = Array.from(g.getParameter(g.DEPTH_RANGE) as Float32Array) as [number, number];
+    else this.ensureTargets(g, w, h);
+    g.bindFramebuffer(g.FRAMEBUFFER, mat ? this.matFbo : this.fbo);
     g.viewport(0, 0, w, h);
     // (clearBuffer*: leaves MapLibre's cached clear colour and depth alone)
     g.depthMask(true);
-    g.clearBufferfv(g.COLOR, 0, [0, 0, 0, 0]);
+    for (let i = 0; i < (mat ? mat.tex.length : 1); i++) g.clearBufferfv(g.COLOR, i, [0, 0, 0, 0]);
     g.clearBufferfv(g.DEPTH, 0, [1]);
 
     const setShadow = (U: (n: string) => WebGLUniformLocation | null) => {
@@ -1194,7 +1497,7 @@ export class BuildingLayer implements CustomLayerInterface {
       g.activeTexture(g.TEXTURE0);
     };
 
-    const p = this.prog;
+    const p = mat ? (this.matProg ??= program(g, VS, FS.replace('\n', '\n#define DEFERRED\n'))) : this.prog;
     const U = (n: string) => this.loc(p, n);
     g.useProgram(p);
     g.uniformMatrix4fv(U('u_flat'), false, new Float32Array(flat));
@@ -1211,6 +1514,16 @@ export class BuildingLayer implements CustomLayerInterface {
     g.uniform1i(U('u_cap'), 2);
     g.activeTexture(g.TEXTURE2);
     g.bindTexture(g.TEXTURE_2D, capOk ? this.cap : null);
+    g.uniform1i(U('u_cladOk'), this.cladOk);
+    this.clad.forEach((t, i) => {
+      g.uniform1i(U(i ? 'u_cladB' : 'u_cladA'), 3 + i);
+      g.activeTexture(g.TEXTURE3 + i);
+      g.bindTexture(g.TEXTURE_2D_ARRAY, t);
+    });
+    g.uniform1i(U('u_rooms'), 5);
+    const rooms = roomPictures(g, () => this.map?.triggerRepaint());
+    g.activeTexture(g.TEXTURE5);
+    g.bindTexture(g.TEXTURE_2D_ARRAY, rooms);
     g.activeTexture(g.TEXTURE0);
     setShadow(U);
     g.enable(g.DEPTH_TEST);
@@ -1251,8 +1564,25 @@ export class BuildingLayer implements CustomLayerInterface {
     g.bindVertexArray(null);
     g.bindTexture(g.TEXTURE_2D, null);
 
+    for (const u of [4, 3]) {
+      g.activeTexture(g.TEXTURE0 + u);
+      g.bindTexture(g.TEXTURE_2D_ARRAY, null);
+    }
+    g.activeTexture(g.TEXTURE0);
+
+    photo?.draw(g, { flat, origin: [ox, oy], cam, sun: s, sky: mapEdge(map) }, steady, mpmC, !!mat, setShadow, sh ? sh.texel * 2 : 0);
+
+    if (this.plants?.drawing) {
+      if (photo) this.plants.noteBehind(g, w, h, !!mat);
+      const view: PlantView = { flat, origin: [ox, oy], cam, sun: s, haze, zoom, terrain, exag: map.getTerrain()?.exaggeration ?? 1, half: vp[3] / 2, low: czM, sky: terrain ? 0 : mapEdge(map), turn: this.temporal ? this.frame : 0 };
+      this.plants.draw(g, view, !!mat, setShadow, sh ? sh.texel * 2 : 0);
+      g.activeTexture(g.TEXTURE1);
+      g.bindTexture(g.TEXTURE_2D, sh ? this.sTex : null);
+      g.activeTexture(g.TEXTURE0);
+    }
+
     // the buildings' shadows on the ground
-    if (sh && this.groundProg) {
+    if (sh && this.groundProg && !photo) {
       this.ensureGround(g, map, sh.C, sh.Rm, terrain);
       const q = this.groundProg;
       const V = (n: string) => this.loc(q, n);
@@ -1275,18 +1605,34 @@ export class BuildingLayer implements CustomLayerInterface {
       g.activeTexture(g.TEXTURE0);
     }
 
+    let done = mat ? null : this.tCol;
+    if (!mat && this.temporal) {
+      this.calm ??= new Temporal(g, () => {
+        g.bindVertexArray(this.quad);
+        g.drawArrays(g.TRIANGLE_STRIP, 0, 4);
+        g.bindVertexArray(null);
+      });
+      const range = Array.from(g.getParameter(g.DEPTH_RANGE) as Float32Array) as [number, number];
+      done = this.calm.resolve(this.tCol!, this.tDep!, range, Array.from(steady), invert4, [ox, oy], vp[2], vp[3], false);
+      if (this.calm.busy) map.triggerRepaint();
+    } else if (this.calm) {
+      this.calm.free();
+      this.calm = null;
+    }
+
     // composite at full resolution, with depth
     g.bindFramebuffer(g.FRAMEBUFFER, prevFb);
     g.viewport(vp[0], vp[1], vp[2], vp[3]);
     const q = this.comp;
     g.useProgram(q);
     g.activeTexture(g.TEXTURE0);
-    g.bindTexture(g.TEXTURE_2D, this.tCol);
+    g.bindTexture(g.TEXTURE_2D, mat ? mat.tex[0] : done);
+    g.uniform1i(this.loc(q, 'u_wide'), !mat && this.temporal ? 1 : 0);
     g.uniform1i(this.loc(q, 'u_col'), 0);
     g.activeTexture(g.TEXTURE1);
-    g.bindTexture(g.TEXTURE_2D, this.tDep);
+    g.bindTexture(g.TEXTURE_2D, mat ? mat.depth : this.tDep);
     g.uniform1i(this.loc(q, 'u_dep'), 1);
-    g.uniform2f(this.loc(q, 'u_size'), this.size[0], this.size[1]);
+    g.uniform2f(this.loc(q, 'u_size'), w, h);
     g.enable(g.DEPTH_TEST);
     g.depthFunc(g.LEQUAL);
     g.depthMask(true);
@@ -1295,8 +1641,12 @@ export class BuildingLayer implements CustomLayerInterface {
     g.bindVertexArray(this.quad);
     // the buildings, writing their depth; then their shadows on the ground, depth-tested
     // but not written, so trains, aircraft and the rest drawn later still go over them
+    // (only their depth when the light's still to come: it draws them)
+    if (mat) g.colorMask(false, false, false, false);
     g.uniform1i(this.loc(q, 'u_pass'), 0);
     g.drawArrays(g.TRIANGLE_STRIP, 0, 4);
+    g.colorMask(true, true, true, true);
+    this.materials = mat;
     if (sh) {
       g.depthMask(false);
       g.uniform1i(this.loc(q, 'u_pass'), 1);

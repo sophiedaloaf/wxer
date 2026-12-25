@@ -48,12 +48,15 @@ Build each installer on its own OS. Run `npm run dist:win` on the Windows PC. Th
 | Overlay | GOES-East/West GLM on AWS (`noaa-goes16/18/19`, no key) | Lightning flashes, last 5 min (see below) |
 | Overlay | GOES-East/West ABI L2 Cloud Cover Layers and Cloud Top Height on AWS (`noaa-goes18/19`, no key) | Real clouds in 3D, hourly (see Satellite clouds) |
 | Overlay | NOAA GFS 0.25° low/middle/high cloud cover on AWS (`noaa-gfs-bdp-pds`, no key) | Cloud fill outside GOES coverage |
-| Overlay | OpenStreetMap buildings (OpenMapTiles schema) from MapTiler (with the key) or OpenFreeMap (no key) | 3D buildings from zoom 14 (see 3D buildings) |
+| Overlay | OpenStreetMap buildings (OpenMapTiles schema) from OpenFreeMap (no key) | 3D buildings from zoom 14 (see 3D buildings) |
+| Overlay | ESA WorldCover 2021 v200, 10 m, via Microsoft Planetary Computer (no key; CC BY 4.0: © ESA WorldCover project, contains modified Copernicus Sentinel data processed by the ESA WorldCover consortium); USGS Annual NLCD, 30 m, in the lower 48 (public domain) | Where trees, shrubs and grass grow (see Trees & plants) |
+| Models | Poly Haven (CC0) | The plants, photographed from 64 sides each (`public/textures/plants/`) |
+| Textures | Poly Haven (CC0) | Walls and roofs (`public/textures/buildings/`, 17 materials) |
+| Textures | Poly Haven (CC0) | The rooms behind lit windows, cut from 24 indoor panoramas (`public/textures/rooms.webp`) |
 | Texture | ambientCG Rocks006 (CC0) | The 3D track's ballast (`public/textures/ballast.jpg`, 512 px) |
-| Overlay | Open-Meteo marine + wind APIs (no key; free for non-commercial use) | Sea state for the animated ocean (see below) |
 | Overlay | adsb.fi open data (community ADS-B receivers; no key; non-commercial use) | Live aircraft as 3D models (see Live traffic) |
 | Overlay | Amtraker v3 (open API over Amtrak's train map; no key) and NTAD Amtrak Routes (BTS / FRA, public domain) | Live Amtrak trains as 3D models, the Amtrak network, 3D track close in |
-| Basemap | Satellite: MapTiler Satellite if a key is set (sub-metre aerials over the US), otherwise EOX Sentinel-2 cloudless 2020 (10 m; no key; CC BY-NC-SA 4.0, non-commercial). Or a plain map from CARTO: Gray, Dark or Light | Satellite keeps CARTO's vector labels, borders and roads on top. Gray is the dark style recoloured in the app |
+| Basemap | Satellite: Mapbox Satellite with a token, or MapTiler Satellite with a key (both sub-metre aerials over the US), otherwise EOX Sentinel-2 cloudless 2020 (10 m; no key; CC BY-NC-SA 4.0, non-commercial). Or Photoreal: Google Photorealistic 3D Tiles (needs a key). Or a plain map from CARTO: Gray, Dark or Light | Satellite keeps CARTO's vector labels, borders and roads on top. Gray is the dark style recoloured in the app |
 | Basemap | NASA GIBS VIIRS Black Marble (no key; public domain) | City lights on the night side (see Day & night) |
 
 Single-site products: super-res reflectivity and velocity (N0B/N0G…, 0.25 km × 0.5°), storm-relative velocity, ZDR, CC, KDP, hydrometeor classification (tilts 1–4 plus SAILS), digital hybrid scan reflectivity, composite reflectivity, enhanced echo tops, digital VIL, instantaneous precip rate (DPR), 1-hour / 3-hour / 24-hour / storm-total accumulations, the difference products, and the legacy 16-level products. The picker only lists products the site has issued in the last 3 hours.
@@ -105,20 +108,18 @@ Lightning comes from the GOES Geostationary Lightning Mapper (GLM L2 LCFA). Each
 - **Night lighting:** clouds are shaded by the real sun position at scan time, so a night storm renders dark and moonlit and its flashes stand out.
 - **Playback:** volume flashes are skipped during 3D playback; the 2D dots still play.
 
-## Ocean
+## Water
 
-The basemap's water is drawn as an animated sea (`src/ocean/`). The **Ocean waves** toggle in the layers panel turns it off.
+The map's water is simulated (`src/water/`), in every basemap, Photoreal included. The **Water** toggle in the layers panel turns it off. None of it is measured: how a stretch of water looks follows from what kind it is, how wide it is and how far off the shore is.
 
-- **Where the water is:** MapLibre itself works this out. A fill layer (`ocean-key`) paints the basemap's water in key colours (one for open sea, one for inland water). Custom layers capture the screen just before and just after that fill, and the per-pixel difference gives water coverage. That is exactly the coastline MapLibre rendered, at the right tile level, with antialiased edges, and hidden behind hills when 3D terrain is on. No geometry is built.
-- **Upscaler:** the expensive shading runs at a fraction of the screen's resolution. A full-resolution composite then upsamples it onto the water mask, so coastlines stay sharp however low the shading resolution goes. The fraction adapts to measured frame times.
-- **Real sea state:** swell height, direction and period, wind-sea height and period, and 10 m wind come from Open-Meteo for the displayed time, archive dates included. A wave period T gives a wavelength gT²/2π.
-- **Waves:** the surface is built from summed waves shaped like exp(sin x − 1), which gives sharp crests and broad troughs. Each wave drags the sample point of the next, so the waves bunch and fold into one another. This follows afl_ext's "Very fast procedural ocean" on Shadertoy. Here, the first wave takes the real dominant wavelength and direction. Shorter waves turn from the swell's direction toward the wind's, every wave moves at its deep-water speed, and the height scale follows the significant wave height.
-- **Scale-aware, no shimmer:** only waves of at least about 6 shading texels per wavelength are drawn, and the last one fades in smoothly. Finer slopes become roughness (Cox–Munk mean-square slope for the wind) that widens the sun's glint. So does the normal's change within a texel (specular antialiasing), which is what stops glints from sparkling pixel by pixel.
-- **Lighting:** Fresnel sky reflection, sun glint from the real sun position, a sky with a sun halo, ACES tone mapping graded to each basemap (on satellite, the imagery's own water colour shows through as shallows and sediment), whitecaps from the wind (Monahan's coverage law, as streaks along the wind), gust patches, lightning flashes reflected in the water, and dark seas at night.
-- **Surface texture:** roughness varies at every scale a real sea shows from above: gust patches (kilometres), cat's paws stretched along the wind (hundreds of metres), wind streaks (tens of metres apart, from about 2 m/s), and calm slicks in light winds. Each scale fades to its average before it gets too fine to draw. The variations show in the glint and the sky's reflection.
-- **Full-resolution detail:** the final full-resolution pass adds the short waves the reduced-resolution shading can't show. They brighten or darken the reflected light, so the upscaler doesn't blur the water.
-- **Lakes and rivers:** a fetch-limited chop from the local wind, no swell.
-- **Data budget:** Open-Meteo's free tier counts one unit per location (600 a minute, about 10,000 a day). Points come in fixed 4×4 blocks of a global grid that gets coarser as you zoom out, at most 3×3 blocks per view, only where there's water. Each block is fetched for a whole UTC day and kept in Cache Storage, and requests are paced to stay under 480 units a minute. A new view typically costs 64–260 units; revisiting a view or replaying a day costs nothing.
+- **Kinds:** OpenStreetMap says which is which. *Seas* have swell with wind waves on it, breakers and wash on open beaches, and shallows that go turquoise toward the tropics. *Lakes* have waves as long as their width lets the wind raise; ponds only ripple. *Rivers* are silty, with ripples and boils carried downstream (their centrelines are drawn the way they run). *Pools* are blue and nearly still. One kind goes over into the next, as the Hudson into the harbour.
+- **Where it is:** MapLibre itself works this out. A fill layer (`ocean-key`) paints the water in key colours, one for each kind. Custom layers capture the screen just before and just after that fill, and the per-pixel difference gives water coverage: exactly the shoreline MapLibre drew, with antialiased edges, and hidden behind hills when 3D terrain is on.
+- **What it's like there:** a worker (`field.worker.ts`) draws the same vector tiles from above, 768² cells round the view, and works out each spot's distance to the shore, the current, and how open the water is.
+- **Waves** (`waves.ts`): 24 waves of fixed length and direction, 74 m down to 0.4 m, each at its own deep-water speed and shaped like exp(sin x − 1) (sharp crests, broad troughs, after afl_ext's "Very fast procedural ocean" on Shadertoy). Kind and place only say how high each one stands, so nothing tears where one kind meets another. Waves too short for a pixel become roughness, which widens the sun's glitter.
+- **Light:** the same sky and sun as the buildings', by Fresnel; lightning reflected; dark at night. From far out over Satellite, the imagery's own sea colours show through.
+- **Flat maps:** the shading runs at a fraction of the screen's resolution, adapting to measured frame times, and a full-resolution composite puts it onto the coverage. With 3D terrain it lies at the height of the water nearest the middle of the view.
+- **Photoreal:** Google's surface wears the water where it lies at the water's level, so bridges, piers and boats, which stand above it, stay as they are. On High and Ultra it takes the traced shadows.
+- **Reflections (High and Ultra, every basemap):** buildings, bridges, trees, hills and city lights are traced in the water as if it were calm: across the screen's own depth first, which is sharp, then through the height squares for what's off screen. Each pixel's wave then bends that image, so it ripples at full resolution without tracing anew. On Ultra, storm clouds are mirrored too, in Photoreal as well.
 
 ## Graphics quality
 
@@ -127,7 +128,7 @@ The basemap's water is drawn as an animated sea (`src/ocean/`). The **Ocean wave
 - **Balanced:** unknown GPUs.
 - **Low:** base M1/M2, older Intel integrated graphics, mobile GPUs and software rendering.
 
-The heavy passes then adapt to measured frame times. Low also renders the whole map at 1.25× instead of the screen's 2× and lets the browser upscale, which cuts the pixel count by about 2.5×. The ocean only requests redraws while its motion is visible (zoomed in, or during lightning). Zoomed out, it costs nothing between other updates.
+The heavy passes then adapt to measured frame times. Low also renders the whole map at 1.25× instead of the screen's 2× and lets the browser upscale, which cuts the pixel count by about 2.5×. The water only requests redraws while its motion is visible (zoomed in, or during lightning). Zoomed out, it costs nothing between other updates.
 
 The radar's 3D volumes get finer with each step up (`profile()` in `src/gfx.ts`). *Quality* in the Volume panel follows the preset unless you pick one there.
 
@@ -138,12 +139,26 @@ The radar's 3D volumes get finer with each step up (`profile()` in `src/gfx.ts`)
 | Cloud billows | soft | soft | soft | carved, self-shadowing | carved finer, longer shadows, sky light in the creases |
 | Cloud grid | 512² × 0.3 km | same | same | same | 768² × 0.2 km when not playing |
 | Light | grid only | grid only | grid only | grid only | + SSR and SSGI |
+| Traced light on the map | – | – | – | 1 ray, half resolution | 3 rays, 0.6 |
 
 **Ultra** is for strong graphics cards, and Auto never picks it:
-- **SSR:** storms are mirrored in water, following each ray across the screen, then through the cloud volume for what the screen doesn't show. Needs *Ocean waves* on; buildings and terrain aren't mirrored.
+- **SSR:** storms are mirrored in water, following each ray across the screen, then through the cloud volume for what the screen doesn't show. Needs *Water* on. Buildings and hills are mirrored by the traced light below.
 - **SSGI:** clouds and ground light each other from what's on screen: towers fill each other's shade, the ground lights cloud bases, and lightning lights the land.
 - **Finer grid:** it takes seconds of processor time and 150 MB a scan, so the usual grid shows first, and stays while the timeline plays.
 - **High and Ultra pace themselves:** each march's time on the graphics card is measured, and the resolution drops (to 45% at least) to stay within 12 or 20 ms.
+
+### Traced light
+
+On High and Ultra, sun shadows, bounced light and reflections are traced through the whole map: ground, 3D terrain, buildings, trees and plants, water, aircraft and trains (`src/render/SceneLight.ts`). *Traced light* in the layers panel turns it off. Close in (from zoom 13.4, or zoom 7 with 3D terrain on) everything is traced together; from there out to the whole globe the basemap itself is (see the last point). It follows the design of Unreal Engine's Lumen:
+
+- **A simple copy of the scene to trace** (Lumen: distance fields): the height of every spot seen from above, 1024² cells in five nested squares, each four times wider than the last, so that shade goes on to the horizon. Coarser copies hold the highest point of each block, so rays skip open air. Aircraft and rail cars are boxes. What this can't show is anything overhanging: bridges and arches are solid down to the ground.
+- **Light remembered on surfaces** (surface cache): each cell keeps its colour, taken from the map itself, and the height below which it's in shade, so a ray that hits something needs one look-up.
+- **Last frame's picture first:** what a ray hits is read from it where a building shows, already lit, so light keeps bouncing.
+- **Few rays, reused:** averaged over up to 64 frames (24 with traffic about), following each spot as the camera moves, then smoothed along surfaces. When nothing moves, tracing stops.
+- **Glass on its own:** each building pixel knows how much of it is glass, so windows too small to see one by one still mirror the city and the sky. Bounced light is doubled (Lumen's "diffuse colour boost"), as only a few of its bounces are followed.
+- **Its own pace:** the resolution drops to stay within 4 (High) or 8 ms (Ultra) of the graphics card's time.
+
+The satellite picture has its own light in it, so the ground is only made darker or lighter by how its light compares with an open spot's. Radar on the ground lights nothing and is hardly shaded. Terrain heights come from the same open elevation tiles as the 3D terrain.
 
 **Performance** (called Ultra before) keeps every feature and makes each as cheap as it can be. Auto never picks it.
 - **Resolution:** the map renders at 1×, a quarter of a retina screen's pixels.
@@ -154,12 +169,12 @@ The radar's 3D volumes get finer with each step up (`profile()` in `src/gfx.ts`)
   - The ground is shadowed by the sheet, offset toward the sun.
   - It costs a few texture reads per pixel instead of hundreds.
 - **Clouds zoomed in:** between zoom 5.5 and 6.5 the sheet cross-fades into a lighter volume: 20 steps, a 2-step light march and no detail noise. The march only ever covers the pixels on screen, so it is already culled to the view.
-- **Ocean and buildings:** both shade at lower resolution.
+- **Water and buildings:** both shade at lower resolution.
 - **Panels:** the frosted panels lose their live blur and become solid. The browser re-blurs the moving map behind every panel on every frame of a pan or zoom, at full screen resolution, and that competes with the map for the GPU.
 
 **Reuse across every tier.** The radar loop, lightning and traffic repaint the map many times a second while the camera is still. The expensive passes don't redo their work on those frames:
 - **Clouds:** the march only reruns when the view, sun, data or fade changes.
-- **Ocean:** zoomed out and still, the shading pass is reused until the view or sun changes or a map tile arrives.
+- **Water:** zoomed out and still, the shading pass is reused until the view or sun changes or a map tile arrives.
 - **Radar volume:** the 3D volume already worked this way.
 - **Night lights:** the blur drops to one tap where it would be under a pixel wide.
 
@@ -175,6 +190,7 @@ The radar's 3D volumes get finer with each step up (`profile()` in `src/gfx.ts`)
 | Zoom 15, buildings | – | 31 ms | 15 / 22 ms | 12 / 18 ms |
 
 The atmosphere around the globe is MapLibre's analytic glow and the sky is a closed-form gradient (`GLSL_SKY`). Neither is a volume, and both cost almost nothing.
+- **The basemap, from far off** (`src/render/ReliefLight.ts`): sun on the slopes, the shadows hills throw and light bouncing between valley walls, traced through real elevation for any basemap, tilted or not, under the radar. It's traced on the map and not the screen (Lumen's surface cache): three nested squares round the view, averaged over a dozen rounds, then left alone until the view or the sun moves on. Heights are exaggerated as the view widens (up to 6×), or relief would vanish from far off.
 
 ## Globe
 
@@ -182,20 +198,36 @@ Zoomed out, the map is a globe with an atmosphere glow. It blends into the flat 
 
 MapLibre's own layers handle the globe natively. The custom WebGL layers each needed changes:
 - **Single-site scans:** placed on the sphere and blended into the flat map as the globe flattens, using the same planet frame MapLibre uses.
-- **Ocean:** the water mask is screen-space and works unchanged. The shading intersects the planet instead of a flat sea plane.
+- **Water:** the water mask is screen-space and works unchanged. The shading intersects the planet instead of a level plane.
 - **3D volume:** waits for the flat map, since a storm volume is only a few pixels tall at globe zooms.
 
 A basemap switch carries the projection inside the new style (`transformStyle`). Calling `setProjection` while a style's sources start loading left the satellite imagery never requesting tiles.
 
 The atmosphere is lit by the real sun through the style's light (`updateAtmosphereSun`). It used to wait for `isStyleLoaded()`, which stays false while any tile is still loading, so with live radar and traffic the sun was often never applied. The glow then came from MapLibre's default light, unrelated to the terminator, and could be dim or missing. It is now applied directly and retried on the next tick if the style isn't ready.
 
+## Photoreal (optional)
+
+Real cities as one photographed 3D surface, from Google's Photorealistic 3D Tiles (`src/photo/`). Set `VITE_GOOGLE_MAPS_KEY` in `.env.local` to a key with the Map Tiles API enabled; without one the Photoreal button isn't there. It works wherever Google has it, from zoom 10.5 in; further out, Satellite stands in for it until the view is close again. Picked from far out, it goes to the nearest of the cities in `src/photo/cities.ts` (also under View → Photoreal City); right-click → See it in Photoreal goes to that spot.
+
+- **Light:** the tiles are drawn as part of the buildings layer, so they get the real sun, shadows, bounced light and reflections. Google's own sunlight and shadows are in the photographs; the shader evens them out, but can't remove them.
+- **Radar, warnings and outlooks** lie on streets, roofs and hills alike. **Trains** follow the ground in the tiles (each tile's height map, limited to grades a train could climb, so bridges and trees over the line don't lift it).
+- **Cost:** one "root" request is billed per page load (it is good for three hours and kept across basemap switches): 1,000 a month are free, then $6 per 1,000 (December 2026). Set a daily quota in the Google Cloud console. Restrict the key to your site and to the Map Tiles API.
+- **Trees:** in closed woods, our own trees (see Trees & plants) stand a third of the way sunk into Google's, so most of each shows as leaves, and let some of the colour behind them through. Where they grow comes only from the public land-cover maps and OpenStreetMap, never from Google's tiles, as its terms ask; the credits say they're added.
+- **Night lights** (`src/photo/CityLights.ts`): street lamps along OpenStreetMap's roads and lit windows where it has buildings, in the mixed colours of real cities: sodium orange, amber, warm to cold whites, mercury's minty green. They come on at dusk with Day & night, and aren't worked out from Google's tiles either.
+  - **Colours go by the place** (`src/photo/lights.worker.ts`): OpenStreetMap's land use picks the mix (homes warm, shops and campuses white, works and railways sodium), and each quarter has either old lamps or new ones. Big bridges are strung in a colour of their own, bars, shops and hospitals have signs, runways and taxiways their white and blue, stadiums floodlights. None of it falls on water.
+  - **Rooms** (`src/render/rooms.ts`): a lit window looks into a photograph of a real room, laid on its walls so it shifts as you pass and tinted by the lamp in it. Homes, places of work and shopfronts have their own. Satellite's buildings use the same ones.
+  - **Traced:** what shines is kept beside the heights the rays run through, so streets and windows light the walls and trees round them and show in glass and water, on screen or off.
+- **Trains:** only the rails are ours there; the bed and the ties are in Google's photographs. Their height is the surface's, less what no train could climb: a line stays under the roads, roofs and stations over it, and up on bridges of its own.
+- **Clouds:** the satellite's clouds gain detail zooming in (not on Performance graphics), sharpen while the view is still, and leave the spot you're looking at clear.
+- **Google's terms:** no other map with it (our satellite picture, labels and buildings are off), its logo and the credits of the tiles in view always show, and no videos of it: exports switch to Satellite.
+
 ## High-resolution satellite (optional)
 
-Copy `.env.example` to `.env.local` (git-ignored), set `VITE_MAPTILER_KEY` to a key from [MapTiler Cloud](https://cloud.maptiler.com/account/keys/) and restart `npm run dev`. The satellite basemap then uses MapTiler Satellite at every zoom, and the max zoom goes from 15 to 18. The key is checked once at startup. If it's missing or rejected, the map falls back to Sentinel-2 cloudless and logs a warning.
+Copy `.env.example` to `.env.local` (git-ignored), set `VITE_MAPBOX_TOKEN` to a public token (`pk.…`) from the [Mapbox console](https://console.mapbox.com/account/access-tokens/) and restart `npm run dev`. The satellite basemap then uses Mapbox Satellite at every zoom, and the max zoom goes from 15 to 18. `VITE_MAPTILER_KEY` (a [MapTiler Cloud](https://cloud.maptiler.com/account/keys/) key) works too, and is the fallback if both are set. Each is checked once at startup; with neither accepted, the map uses Sentinel-2 cloudless and logs a warning. Mapbox's terms want its logo and credits on the map: they show in the bottom right corner while its imagery does.
 
 `.env.local` is deliberately kept out of git, so cloning or pulling onto another machine brings no key. The app then quietly falls back to Sentinel-2, which stops at zoom 15. Recreate the file on each machine. The desktop app bakes the key in at build time, so rebuild it afterwards.
 
-The key ends up in the client bundle, as every browser map key does. In MapTiler Cloud, restrict it to your site's origins. A key restricted to `http://localhost:*` is refused inside the desktop app, whose pages come from `app://wxer`. Leave that key unrestricted or allow that origin too. Each 512 px tile counts against the plan's request quota, and tilted 3D views load many tiles.
+The key ends up in the client bundle, as every browser map key does. Restrict it to your site's address in the provider's console. The desktop app's pages come from `app://wxer`, so give its build a separate, unrestricted token. Each 512 px tile counts as a request, and tilted 3D views load many. Mapbox gives 750,000 raster tiles a month free, then charges the card on file ($0.25 per 1,000, December 2026); MapTiler's free plan stops instead.
 
 ## Day & night
 
@@ -212,7 +244,7 @@ On the satellite map the Earth is lit by the real sun for the time on screen. Li
   - Fields, parks, blocks and water stay dark.
   - Night lights are only fetched and drawn while some of the view is in darkness.
 - **Atmosphere:** MapLibre's atmosphere light is anchored to the map and pointed at the subsolar point, so the glow at the limb is bright on the day side.
-- **Ocean:** the sea uses the same per-pixel sun, so glint, sky reflection and scattering fade out across the terminator.
+- **Water:** the sea uses the same per-pixel sun, so glint, sky reflection and scattering fade out across the terminator.
 - **Gray, Dark and Light basemaps:** these are plain cartographic maps and have no day/night.
 
 ## The scan card
@@ -225,7 +257,8 @@ Toggle **Live flights** and **Amtrak trains** with the plane and train buttons u
 
 - **Flights:** `/adsb` is proxied to adsb.fi's open data API (`vite.config.ts`), because that API sends no CORS headers. The feed is polled every 5 s for a circle around the view, capped at 250 nm (the API's limit), so aircraft dots appear from about zoom 6. Between reports each aircraft is dead-reckoned from its ground speed, track and vertical rate, and eases onto each new fix. Bank comes from the turn rate and pitch from the climb gradient. Altitude is GNSS (ellipsoid +30 m for the geoid over the US) or barometric. With 3D terrain, the height above the ground is kept under exaggeration.
 - **Aircraft models** (`src/traffic/aircraft.ts`): about 200 ICAO type codes carry their real length, span, height and fuselage width, plus their layout: engines under the wings or on the tail, T-tail, high wing, props, rotors. Propeller aircraft have real propellers: a spinner and 2–6 twisted blades per hub (by type), plus a faint swept disc. The blades spin in the vertex shader about their own hub (each mesh carries its hubs; the blade vertices' material says which). Unknown types fall back to the closest variant, then to the ADS-B emitter category. About 35 airlines get livery colours (body, belly, tail) from the callsign prefix. These are low-poly stand-ins with the right proportions, not replicas: no free, redistributable models turned up that were accurate per type.
-- **Trains:** Amtraker gives each train's last position, speed and compass heading as of a fix time, refreshed every minute. Each train is snapped onto its route line, runs along it at the reported speed for up to 8 minutes, and eases onto the next fix. Each car sits on its two bogies on the line, so trains bend through curves. Each car also tilts with the grade between its bogies. The feed has no consists, so each route gets its usual equipment (`src/traffic/trains.ts`). Western long-distance trains get P42s and Superliners. Eastern long-distance trains get an ALC-42 with Viewliners and Amfleets. The Northeast Corridor gets ACS-64s with Amfleets, and Acela gets its own trainsets. The Midwest gets SC-44 Chargers with Ventures, California gets Chargers with bi-levels, and Cascades gets Talgo sets. A locomotive's nose slopes down only above a shoulder: below it the paint and stripes run straight to the front and wrap around the ends, the windscreen is a band across the slope, and the cab's side windows are separate panels on its straight sides. (Scaling the whole section down the nose bent every stripe and window along the taper.)
+- **Trains:** Amtraker gives each train's last position, speed and compass heading as of a fix time, refreshed every minute. Each train is snapped onto its route line, runs along it at the reported speed for up to 8 minutes, and eases onto the next fix. Each car sits on its two bogies on the line, so trains bend through curves. Each car also tilts with the grade between its bogies. The feed has no consists, so each route gets its usual equipment (`src/traffic/trains.ts`). Western long-distance trains get P42s and Superliners. Eastern long-distance trains get an ALC-42 with Viewliners and Amfleets. The Northeast Corridor gets ACS-64s with Amfleets, and Acela gets its own trainsets. The Midwest gets SC-44 Chargers with Ventures, California gets Chargers with bi-levels, and Cascades gets Talgo sets. Every locomotive and car has its own shape and its own paint, matched to photographs: the P42, ALC-42, NextGen Acela, ACS-64 and three Charger liveries; Superliners, Amfleets, Viewliners, Ventures, California cars and Talgos. The body is one skin, stretched over cross-sections that taper into the nose, with bogies, tanks, couplers, horns and pantographs built on.
+- **Train skins:** `src/traffic/trainPaint.ts` paints each kind in a worker the first time one is seen (under a second): colour and glass in one picture; bumps, roughness and metalness in the other. Fluted stainless steel, seams, rivets, grilles, windows, lettering, road grime and dents are all in there, so bare steel mirrors the sky and paint doesn't.
 - **Network and track:** `scripts/build-amtrak.mjs` turns the NTAD Amtrak Routes layer (49 routes, 700k points) into `public/amtrak/routes.json`, the per-route paths trains run on (simplified to ±0.4 m, 1.1 MB). It also writes `public/amtrak/track.json`, the same lines with track shared by several routes kept once (0.67 MB). Both load only when trains are turned on. At load, each route's corners are rounded into arcs. Route paths are also snapped onto the track lines, so trains on a route whose copy of a shared line was dropped still ride on the drawn track.
 
 From zoom 15 the track around the camera is built in 3D, within up to 3 km (rails within 900 m, ties within 500 m), so a tilted view no longer builds track out to the horizon:
@@ -241,11 +274,22 @@ The track lies on a smoothed grade: the ground along the line is averaged over a
 ## 3D buildings
 
 Toggle **3D buildings** in the layers panel (on by default; zoom 14 and closer). Footprints and heights come from OpenStreetMap in OpenMapTiles vector tiles, decoded and extruded in workers (`src/buildings/`) and drawn by `src/render/BuildingLayer.ts`:
-- **One look everywhere:** every building is drawn with its own materials. (An earlier version tinted roofs and walls from a capture of the satellite imagery on screen: it gave blotchy roofs, and a different look near the screen's edges, where the capture ran out.)
-- **Facades:** procedural, from each building's height and seed: houses in render or brick, offices in stone or concrete with window bands, towers in glass curtain walls. Windows show rooms behind the glass, and some are lit at night. OSM's `building:colour` tints them where it's tagged.
+- **Roofs:** the map only has footprints, so buildings under 13 m draw lots (the same one every time): gable, hip, gambrel, shed or flat with a parapet; wide sheds get low metal roofs. L- and T-shaped houses are taken apart into rectangles whose roofs run into each other (`src/buildings/roofs.ts`).
+- **Facades:** laid out from each building's height and seed: houses in render, siding or brick, offices in stone or concrete with window bands, towers in glass curtain walls. Windows show rooms behind the glass, and some are lit at night. OSM's `building:colour` tints them where it's tagged.
+- **Photographed surfaces:** walls and roofs are clad in 17 photographed materials (shingles, slate, clay tiles, sheet metal, tar, gravel, bricks, stucco, siding, concrete, facade tiles), each with its colour, bumps, roughness, crevices and metalness. Their overall tone leans toward the map's own colour at that spot, so they sit in the imagery.
 - **Light:** shaded physically (`src/render/pbr.ts`) by the real sun with Day & night on, with sun shadows cast on the buildings and the ground.
 - **Order:** street names and house numbers lie under the buildings, and trains and aircraft draw over them.
 - **Cost:** far tiles draw only their big buildings (judged by a tile's point nearest the camera, so a tile running up to the camera never drops its small ones), and the facade detail fades out where a window would be a few pixels. The buildings render at a lower resolution while the camera moves or frames run long (the graphics tier sets the range) and are composited at full resolution with their depth.
+
+## Trees & plants
+
+Toggle **Trees & plants** in the layers panel (on by default; from zoom 13.4, grass from zoom 16). Drawn by `src/render/Plants.ts`, planted in workers (`src/plants/plants.worker.ts`):
+- **Weight paint map:** each zoom-14 tile gets a 512² picture of how much tree, shrub and grass grows at each spot, and how dry it is. It starts from land cover (ESA WorldCover; NLCD in the lower 48, which tells evergreen from leafy woods; elsewhere latitude decides). OpenStreetMap's woods and parks are painted in, and its roads, rails, water, runways and buildings painted out.
+- **Twelve kinds:** fir, pine, three broadleaved trees, four shrubs or ferns, two grasses and dandelions, picked by the map and by chance.
+- **Pictures, not models:** each plant is a few triangles showing the nearest of 64 photographs, with depth facing and shade, so it's lit like anything else. The biggest are drawn first and the smallest dropped as they shrink on screen. Grass is grown on the graphics card around the camera. The graphics preset sets the most plants (18,000 on Perf to 450,000 on Ultra); Low and Perf have no grass.
+- **Colour:** on the satellite map, plants lean toward the photograph's own colour under them, more so far off. Radar on the ground colours the plants standing in it.
+- **Light:** they cast and catch shadows, and are in the traced light on High and Ultra.
+- **No shimmer:** on Balanced and up, plants and buildings are drawn a fraction of a pixel to one side each frame and averaged into the frames before (`src/render/Temporal.ts`), so leaves thinner than a pixel don't flicker.
 
 ## Satellite clouds
 
@@ -273,7 +317,7 @@ Toggle **Satellite clouds (3D)** in the layers panel. Real clouds from NOAA's GO
 
 ## Sky at ground level
 
-On the satellite map, the cloud layer also paints the sky above the flat map's edge: a blue zenith over a pale horizon, an orange horizon toward the sun through twilight, dark at night, and the sun's disc and glow where the sun really is for the time on screen. The sky is drawn behind the clouds and at the far plane, so terrain in front of it hides it. Far clouds fade into the horizon's haze. MapLibre's own sky and its fog over the ground take the same zenith and horizon colours (`skyColors`), so the ground blends into the sky, and go back to the dark of space zoomed out. The camera can now tilt to 85° (it was 78°), which shows about 13° of sky above the horizon at ground level: the sun is in view when it's low.
+On the satellite map, the cloud layer also paints the sky above the flat map's edge: a blue zenith over a pale horizon, an orange horizon toward the sun through twilight, dark at night, and the sun's disc and glow where the sun really is for the time on screen. The sky goes right above the ground and what's drawn on it, and under buildings and clouds, so it never crosses them; with 3D terrain it also fills in where the hills stop short of the horizon. Far clouds fade into the horizon's haze. MapLibre's own sky and its fog over the ground take the same zenith and horizon colours (`skyColors`), so the ground blends into the sky, and go back to the dark of space zoomed out. The camera can now tilt to 85° (it was 78°), which shows about 13° of sky above the horizon at ground level: the sun is in view when it's low.
 
 ## Menus (desktop app)
 
@@ -285,7 +329,7 @@ The title bar carries a menu strip next to the name: File, View, Radar, Layers, 
 
 - **Formats:** MP4 (H.264, H.265), WebM (VP9, AV1) and GIF. Only the encodings the computer has are offered. Frames go through the browser's own video encoder; the file writers and the GIF encoder are in `src/export/`.
 - **Every frame waits for its data** (`src/export/render.ts`), so a slow connection makes a render slower, not worse. The map goes back to how it was afterwards.
-- **Ray-traced clouds** (`src/render/CloudTracer.ts`): offered only for the Clouds product on a high-end graphics card. Each pixel follows many light paths through the storm, scattering as they go, in a cloud grid twice as fine across with extra billow detail. It is much slower than the usual clouds. Rays that meet water bounce off its waves (`OceanLayer.mirror` hands over their shape), so storms are mirrored in it; this needs *Ocean waves* on. Buildings and terrain aren't mirrored.
+- **Ray-traced clouds** (`src/render/CloudTracer.ts`): offered only for the Clouds product on a high-end graphics card. Each pixel follows many light paths through the storm, scattering as they go, in a cloud grid twice as fine across with extra billow detail. It is much slower than the usual clouds. Rays that meet water bounce off its waves (`WaterLayer.mirror` hands over their shape), so storms are mirrored in it; this needs *Water* on.
 - **GPU + CPU** (3D volumes): the processor prepares up to five radar scans side by side so the graphics card isn't kept waiting. *Light on CPU* sticks to two.
 - **Graphs while it renders** (`src/ui/loadGraphs.ts`): time per frame, GPU, CPU and memory. The last three come from the desktop app (`electron/stats.js`: `nvidia-smi`, or Windows' own counters, or `ioreg` on a Mac); a browser only shows time per frame and, in Chrome and Edge, the page's memory.
 
@@ -322,6 +366,7 @@ The cloud icon in the rail opens the volume view. It loads the full NEXRAD Level
   - Live, the latest volume is projected forward to the current time and keeps moving. When the next real scan arrives, it morphs into it and continues with the motion re-estimated from the new pair.
   - Live clouds also evolve: the change between the last two scans (growth, decay) is carried past the latest one, easing in over a few seconds and saturating at 60% of that change. Only density follows the trend, and growth only strengthens cloud the latest scan clearly has, so no new features appear. When a scan lands, the trend first relaxes back to the last real scan (0.7 s) and then morphs into the new one, so the hand-off has no jump.
   - The renderer only re-marches when the drift would be visible at the current zoom. Clouds are the exception: they re-render at ~30 fps so the projection glides continuously, and their fine edge detail boils in place (three phase-shifted noise copies cross-fading, drifting upward), so they look alive even though real storm motion is under a pixel per second.
+  - Buildings and hills stand in front of the storm, or in it, by how far off each is, and buildings take its shade.
   - Cloud shadows: when the clouds volume is built, sunlight is traced down through every column (from the real sun position at scan time) to a 512×512 ground shadow map. Faint echo the renderer erodes away, such as clear air, bugs and clutter, casts no shadow. The map is softened into a ~4 km penumbra and drawn on the ground MapLibre shows: sea level, or the site's height with 3D terrain. It moves with the clouds and fades out at night. Toggle: **Cloud shadows** in the volume panel.
 - **2D scan underneath** can be switched off for pure volumes.
 - **Cross-section** (`X`): click two points on the map. The panel shows the vertical slice, with hover readout of distance, height and value. The volume is cut along the line, with the half nearest the camera removed so the interior face shows. The endpoints can be dragged.

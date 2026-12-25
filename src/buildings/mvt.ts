@@ -7,7 +7,7 @@ export interface MvtFeature {
   id: number | null;
   type: number; // 1 point, 2 line, 3 polygon
   props: Record<string, Value>;
-  /** rings, each a flat [x0, y0, x1, y1, …] in tile units (not closed) */
+  /** rings (or lines), each a flat [x0, y0, x1, y1, …] in tile units (not closed) */
   rings: number[][];
 }
 export interface MvtLayer {
@@ -124,6 +124,7 @@ function parseFeature(b: Uint8Array, keys: string[], values: Value[]): MvtFeatur
   const rings: number[][] = [];
   if (geom) {
     const g = new Reader(geom);
+    const least = type * 2; // (a point, a line, a ring)
     let x = 0, y = 0, ring: number[] | null = null;
     while (g.pos < geom.length) {
       const ci = g.varint(), cmd = ci & 7, n = ci >> 3;
@@ -132,17 +133,17 @@ function parseFeature(b: Uint8Array, keys: string[], values: Value[]): MvtFeatur
           x += g.svarint();
           y += g.svarint();
           if (cmd === 1) {
-            if (ring && ring.length >= 6) rings.push(ring);
+            if (ring && ring.length >= least) rings.push(ring);
             ring = [];
           }
           ring!.push(x, y);
         }
       } else if (cmd === 7) {
-        if (ring && ring.length >= 6) rings.push(ring);
+        if (ring && ring.length >= least) rings.push(ring);
         ring = null;
       }
     }
-    if (ring && ring.length >= 6) rings.push(ring);
+    if (ring && ring.length >= least) rings.push(ring);
   }
   return { id, type, props, rings };
 }

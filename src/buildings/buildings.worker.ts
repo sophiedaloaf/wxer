@@ -2,10 +2,10 @@
 // layer), clip each footprint to the tile, extrude its walls and triangulate its roof.
 //
 // Vertex (24 bytes, interleaved):
-//   0  int16 ×2   x, y               tile units
+//   0  int16 ×2   x, y               quarter tile units (`extent` counts in these too)
 //   4  uint16 ×2  z, top             decimetres above the building's ground
-//   8  int8 ×4    nx, ny, nz, kind   normal ×127 (east, north, up); 0 house 1 office 2 tower
-//   12 uint16 ×2  u, wall length     decimetres along the wall (roofs: 0, 0)
+//   8  int8 ×4    nx, ny, nz, kind   normal ×127 (east, north, up); 0 house 1 office 2 tower, +4 under a pitched roof
+//   12 uint16 ×2  u, wall length     decimetres along the wall (flat roofs: 0, 0; pitched: along and up the slope)
 //   16 uint16 ×2  building, seed     index in the tile; a per-building random 0…65535
 //   20 uint8 ×4   r, g, b, a         OSM colour when tagged (a = 255), else 0
 // Buildings are written largest first, and `lods` gives the index counts that cover the
@@ -13,6 +13,7 @@
 
 import earcut from 'earcut';
 import { readLayer, ringArea } from './mvt.ts';
+import { roofFor } from './roofs.ts';
 
 export interface BuildRequest {
   id: number;
@@ -157,31 +158,23 @@ function build(q: BuildRequest, bytes: Uint8Array): BuildResult {
     return false;
   };
 
-  // count first, then fill
-  let nv = 0, ni = 0;
-  for (const p of polys) {
-    let pts = 0;
-    for (const r of p.rings) {
-      const m = r.length / 2;
-      pts += m;
-      for (let i = 0; i < m; i++) if (!onEdge(r, i, (i + 1) % m, E)) {
-        nv += 4;
-        ni += 6;
-      }
-    }
-    nv += pts;
-    ni += (pts - 2 + 2 * (p.rings.length - 1)) * 3;
-  }
-  const buf = new ArrayBuffer(nv * STRIDE);
-  const dv = new DataView(buf);
+  // (finer than the tile's own units: a roof's corners rarely fall on them)
+  const SUB = Math.max(1, Math.floor(16384 / E));
+  let buf = new ArrayBuffer(1 << 20);
+  let dv = new DataView(buf);
   const idx: number[] = [];
   const centroids = new Float32Array(polys.length * 2);
   const lods = LOD_SIZES.map(() => 0);
   let v = 0;
   const put = (x: number, y: number, z: number, top: number, nx: number, ny: number, nz: number, kind: number, u: number, len: number, b: number, seed: number, col: [number, number, number] | null) => {
     const o = v * STRIDE;
-    dv.setInt16(o, Math.round(x), true);
-    dv.setInt16(o + 2, Math.round(y), true);
+    if (o + STRIDE > buf.byteLength) {
+      const big = new ArrayBuffer(buf.byteLength * 2);
+      new Uint8Array(big).set(new Uint8Array(buf));
+      dv = new DataView((buf = big));
+    }
+    dv.setInt16(o, Math.round(x * SUB), true);
+    dv.setInt16(o + 2, Math.round(y * SUB), true);
     dv.setUint16(o + 4, Math.min(65535, Math.round(z * 10)), true);
     dv.setUint16(o + 6, Math.min(65535, Math.round(top * 10)), true);
     dv.setInt8(o + 8, Math.round(nx * 127));
@@ -201,19 +194,28 @@ function build(q: BuildRequest, bytes: Uint8Array): BuildResult {
     return v++;
   };
   polys.forEach((p, b) => {
-    centroids[b * 2] = p.cx;
-    centroids[b * 2 + 1] = p.cy;
-    const kind = p.height < 13 ? 0 : p.height < 45 ? 1 : 2;
+    centroids[b * 2] = p.cx * SUB;
+    centroids[b * 2 + 1] = p.cy * SUB;
+    let kind = p.height < 13 ? 0 : p.height < 45 ? 1 : 2;
     const o = p.rings[0];
     const seed = hash(o[0] * 7919 + o[1] * 104729 + q.x * 31 + q.y * 17) & 0xffff;
     // flat-roofed blocks get a parapet: the walls run on past the roof (the shader knows
     // the same height from the seed: 1.0–1.4 m)
-    let hasPar = kind > 0, kept = 0;
+    // (low ones, only some, and half as tall)
+    let hasPar = kind > 0 || (seed % 7 < 4 && p.size > 8), kept = 0, alone = true, whole = p.min < 0.5 && p.rings.length === 1;
     for (const r of p.rings) {
       const m = r.length / 2;
-      for (let i = 0; i < m && hasPar; i++) if (stacked(b, ekey(r, i, (i + 1) % m))) hasPar = false;
+      for (let i = 0; i < m; i++) {
+        const k = ekey(r, i, (i + 1) % m);
+        if (stacked(b, k)) hasPar = whole = false;
+        if (onEdge(r, i, (i + 1) % m, E)) whole = false;
+        if (edges.get(k)!.length > 1) alone = false;
+      }
     }
-    const wallTop = hasPar ? p.height + 1 + 0.1 * (seed % 5) : p.height;
+    const pitched = kind === 0 && whole ? roofFor(p.rings[0], mpu, p.height, seed, !alone) : null;
+    if (pitched) kind += 4;
+    const roofAt = pitched ? pitched.eave : p.height;
+    const wallTop = hasPar && !pitched ? p.height + (1 + 0.1 * (seed % 5)) * (kind ? 1 : 0.5) : roofAt;
     // walls: one quad per edge (skipping edges along the tile's border, where the
     // footprint was cut and the neighbouring tile carries on)
     for (const r of p.rings) {
@@ -230,10 +232,10 @@ function build(q: BuildRequest, bytes: Uint8Array): BuildResult {
         // outward, in screen terms (y down) (dy, −dx); world north is −y
         const d = Math.hypot(x1 - x0, y1 - y0);
         const nx = (y1 - y0) / d, ny = (x1 - x0) / d; // (east, north)
-        const a = put(x0, y0, p.min, p.height, nx, ny, 0, kind, 0, len, b, seed, p.colour);
-        put(x1, y1, p.min, p.height, nx, ny, 0, kind, len, len, b, seed, p.colour);
-        put(x1, y1, wallTop, p.height, nx, ny, 0, kind, len, len, b, seed, p.colour);
-        put(x0, y0, wallTop, p.height, nx, ny, 0, kind, 0, len, b, seed, p.colour);
+        const a = put(x0, y0, p.min, roofAt, nx, ny, 0, kind, 0, len, b, seed, p.colour);
+        put(x1, y1, p.min, roofAt, nx, ny, 0, kind, len, len, b, seed, p.colour);
+        put(x1, y1, wallTop, roofAt, nx, ny, 0, kind, len, len, b, seed, p.colour);
+        put(x0, y0, wallTop, roofAt, nx, ny, 0, kind, 0, len, b, seed, p.colour);
         idx.push(a, a + 1, a + 2, a, a + 2, a + 3);
         u += len;
         kept++;
@@ -241,6 +243,15 @@ function build(q: BuildRequest, bytes: Uint8Array): BuildResult {
     }
     // roof (not for a duplicate wholly inside another)
     if (!kept && p.rings.some((r) => r.length >= 6 && Array.from({ length: r.length / 2 }, (_, i) => i).some((i) => !onEdge(r, i, (i + 1) % (r.length / 2), E)))) {
+      for (let k = 0; k < LOD_SIZES.length; k++) if (p.size >= LOD_SIZES[k]) lods[k] = idx.length;
+      return;
+    }
+    if (pitched) {
+      for (const f of pitched.faces) {
+        const base = v;
+        f.p.forEach((c, i) => put(c[0], c[1], c[2], pitched.eave, f.n[0], f.n[1], f.n[2], kind, f.uv[i][0], f.wall || f.uv[i][1], b, seed, p.colour));
+        for (let i = 2; i < f.p.length; i++) idx.push(base, base + i - 1, base + i);
+      }
       for (let k = 0; k < LOD_SIZES.length; k++) if (p.size >= LOD_SIZES[k]) lods[k] = idx.length;
       return;
     }
@@ -258,7 +269,7 @@ function build(q: BuildRequest, bytes: Uint8Array): BuildResult {
   });
   // (a size class nothing reached still covers the larger ones before it)
   for (let k = 1; k < lods.length; k++) lods[k] = Math.max(lods[k], lods[k - 1]);
-  return { id: q.id, verts: buf.slice(0, v * STRIDE), idx: new Uint32Array(idx), centroids, extent: E, lods };
+  return { id: q.id, verts: buf.slice(0, v * STRIDE), idx: new Uint32Array(idx), centroids, extent: E * SUB, lods };
 }
 
 /** an edge that lies along the tile's border (the footprint was cut there) */

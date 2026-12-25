@@ -358,4 +358,10 @@ export function openRenderDialog(host: RenderHost, info: RenderInfo) {
   sync();
   preview();
   if (settings.warnings) void warnings();
+  // (a map still coming in, as when it has just switched from Photoreal: shown again once it's there)
+  if (!host.loaded())
+    void (async () => {
+      for (let i = 0; i < 80 && isOpen && !host.loaded(); i++) await new Promise((r) => setTimeout(r, 250));
+      preview();
+    })();
 }

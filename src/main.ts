@@ -1,8 +1,12 @@
 import { isMac, setMenus, windowActions } from './desktop.ts';
 import { Lightning } from './lightning/engine.ts';
-import { OceanLayer } from './ocean/OceanLayer.ts';
+import { WaterLayer } from './water/WaterLayer.ts';
 import { CloudLayer, skyColors } from './render/CloudLayer.ts';
-import { BuildingLayer } from './render/BuildingLayer.ts';
+import { Plants, PLANTS_CREDIT, PLANTS_CREDIT_WORN } from './render/Plants.ts';
+import { CITIES } from './photo/cities.ts';
+import { PhotoTiles } from './photo/PhotoTiles.ts';
+import { GLSL_STANDS, SceneLight } from './render/SceneLight.ts';
+import { BuildingLayer, GLSL_SHADOW } from './render/BuildingLayer.ts';
 import { gpuName, guessTier, isHighEnd, profile, savedGfx, saveGfx, type GfxProfile, type GfxSetting } from './gfx.ts';
 import { GLOBE_PROJECTION } from './render/globe.ts';
 import { NIGHT_LIGHTS_SOURCE, NightLayer } from './render/NightLayer.ts';
@@ -74,7 +78,9 @@ interface TFrame {
 const SITES = (sitesJson as Site[]).filter((s) => !s.id.startsWith('T') || s.id === 'TJUA');
 const SITE_BY_ID = new Map(SITES.map((s) => [s.id, s]));
 
-type Basemap = 'satellite' | 'gray' | 'dark' | 'light';
+type Basemap = 'satellite' | 'photo' | 'gray' | 'dark' | 'light';
+/** Google's Photorealistic 3D Tiles (src/photo): the Photoreal basemap is only there with a key */
+const GOOGLE_KEY = String(import.meta.env.VITE_GOOGLE_MAPS_KEY ?? '').trim();
 
 const state = {
   mode: 'mosaic' as 'mosaic' | 'site',
@@ -98,7 +104,7 @@ const state = {
   dbz: [DBZ_MIN, DBZ_MAX] as DbzRange,
   /** the 3D clouds' base, km above ground */
   cloudBase: FIELDS.mix.th.def,
-  toggles: { alerts: true, discussions: true, outlook: false, sites: true, sweep: true, underlay: false, rings: true, lightning: true, ocean: true, daynight: true, clouds: true, buildings: true, flights: false, trains: false },
+  toggles: { alerts: true, discussions: true, outlook: false, sites: true, sweep: true, underlay: false, rings: true, lightning: true, ocean: true, daynight: true, clouds: true, buildings: true, plants: true, light: true, flights: false, trains: false },
   basemap: 'satellite' as Basemap,
   terrain3d: false,
   exag: 1.5,
@@ -142,7 +148,7 @@ const saved: Saved = (() => {
   if (num(saved.opacity, 0.2, 1)) state.opacity = saved.opacity!;
   state.dbz = fixRange(saved.dbz);
   if (num(saved.cloudBase, FIELDS.mix.th.min, FIELDS.mix.th.max)) state.cloudBase = saved.cloudBase!;
-  if ((['satellite', 'gray', 'dark', 'light'] as unknown[]).includes(saved.basemap)) state.basemap = saved.basemap!;
+  if ((['satellite', 'gray', 'dark', 'light', ...(GOOGLE_KEY ? ['photo'] : [])] as unknown[]).includes(saved.basemap)) state.basemap = saved.basemap!;
   if (num(saved.exag, 1, 4)) state.exag = saved.exag!;
   if (saved.radarZ === 'beam' || saved.radarZ === 'ground') state.radarZ = saved.radarZ;
   if (num(saved.fps, 1, 30)) state.fps = saved.fps!;
@@ -151,6 +157,13 @@ const saved: Saved = (() => {
   if (!(v && Array.isArray(v.center) && num(v.center[0], -540, 540) && num(v.center[1], -90, 90) && num(v.zoom, 0, 22) && num(v.bearing, -360, 360) && num(v.pitch, 0, 85)))
     delete saved.view;
 }
+// Photoreal is for close up: further out, Satellite stands in for it until the view is close
+// again (followZoom). `picked` is the person's choice, state.basemap the map there is now.
+const PHOTO_ZOOM = 10.5;
+let picked: Basemap = state.basemap;
+if (picked === 'photo' && (saved.view?.zoom ?? 3.9) < PHOTO_ZOOM) state.basemap = 'satellite';
+/** the maps that show the world as it looks, lit by the real sun */
+const natural = () => state.basemap === 'satellite' || state.basemap === 'photo';
 let saveTimer = 0;
 /** write the settings (debounced: sliders and camera moves call this often) */
 function saveSettings() {
@@ -160,8 +173,8 @@ function saveSettings() {
 function writeSettings() {
   clearTimeout(saveTimer);
   saveTimer = 0;
-  const { toggles, opacity, dbz, cloudBase, basemap, exag, radarZ, fps } = state;
-  const out: Saved = { toggles, opacity, dbz, cloudBase, basemap, exag, radarZ, fps, outlook: state.outlook, hash: location.hash, view: saved.view };
+  const { toggles, opacity, dbz, cloudBase, exag, radarZ, fps } = state;
+  const out: Saved = { toggles, opacity, dbz, cloudBase, basemap: picked, exag, radarZ, fps, outlook: state.outlook, hash: location.hash, view: saved.view };
   try {
     localStorage.setItem(SETTINGS_KEY, JSON.stringify(out));
   } catch {
@@ -204,11 +217,19 @@ function setText(el: Element, text: string) {
 // ---------------------------------------------------------------------------
 // Map
 
-// Satellite imagery. With a MapTiler key (VITE_MAPTILER_KEY in .env.local) it's
-// MapTiler Satellite: aerial photography down to ~0.5 m or better over the US, one
-// product designed to blend across zooms. Without one, or if the key is rejected,
-// it's the keyless EOX Sentinel-2 cloudless mosaic (10 m, so stretched past z14).
-const MAPTILER_KEY = (import.meta.env.VITE_MAPTILER_KEY as string | undefined)?.trim() || '';
+// Satellite imagery, the first of these that answers:
+//  - Mapbox Satellite, with a public token (VITE_MAPBOX_TOKEN in .env.local): aerials down
+//    to 0.3 m or better over US cities, 1–2 m everywhere;
+//  - MapTiler Satellite, with a key (VITE_MAPTILER_KEY): aerials to ~0.5 m over the US;
+//  - EOX Sentinel-2 cloudless, no key (10 m, so stretched past z14).
+const envKey = (v: unknown) => (typeof v === 'string' ? v.trim() : '');
+let MAPBOX_TOKEN = envKey(import.meta.env.VITE_MAPBOX_TOKEN);
+if (MAPBOX_TOKEN && !MAPBOX_TOKEN.startsWith('pk.')) {
+  // (a secret token would be readable by anyone who opens the app)
+  console.warn('VITE_MAPBOX_TOKEN must be a public token (it starts with pk.): ignored');
+  MAPBOX_TOKEN = '';
+}
+const MAPTILER_KEY = envKey(import.meta.env.VITE_MAPTILER_KEY);
 const EOX_IMAGERY: maplibregl.RasterSourceSpecification = {
   type: 'raster',
   tiles: ['https://tiles.maps.eox.at/wmts/1.0.0/s2cloudless-2020_3857/default/g/{z}/{y}/{x}.jpg'],
@@ -218,36 +239,59 @@ const EOX_IMAGERY: maplibregl.RasterSourceSpecification = {
     '<a href="https://s2maps.eu" target="_blank">Sentinel-2 cloudless</a> by EOX IT Services GmbH (contains modified Copernicus Sentinel data 2020)',
 };
 let satelliteSourceP: Promise<maplibregl.RasterSourceSpecification> | null = null;
+/** the imagery is Mapbox's: its logo has to be on the map */
+let fromMapbox = false;
+// (each checked once up front: a rejected key would otherwise be a blank globe)
+async function tileJson(url: string) {
+  const r = await fetch(url);
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  return (await r.json()) as { tiles?: string[]; maxzoom?: number; minzoom?: number; attribution?: string; tileSize?: number };
+}
 function satelliteSource() {
   return (satelliteSourceP ??= (async () => {
-    if (!MAPTILER_KEY) return EOX_IMAGERY;
-    const url = `https://api.maptiler.com/tiles/satellite-v2/tiles.json?key=${encodeURIComponent(MAPTILER_KEY)}`;
-    try {
-      // check the key once up front: a rejected key would otherwise be a blank globe
-      const r = await fetch(url);
-      if (!r.ok) throw new Error(`MapTiler satellite: HTTP ${r.status}`);
-      const tj = (await r.json()) as { tiles?: string[]; maxzoom?: number; minzoom?: number; attribution?: string; tileSize?: number };
-      if (!tj.tiles?.length) throw new Error('MapTiler satellite: no tiles in TileJSON');
-      return {
-        type: 'raster',
-        tiles: tj.tiles,
-        tileSize: tj.tileSize ?? 512,
-        minzoom: tj.minzoom ?? 0,
-        maxzoom: tj.maxzoom ?? 20,
-        attribution: tj.attribution,
-      } as maplibregl.RasterSourceSpecification;
-    } catch (e) {
-      console.warn('MapTiler satellite unavailable, using Sentinel-2 cloudless', e);
-      return EOX_IMAGERY;
+    if (MAPBOX_TOKEN) {
+      const token = encodeURIComponent(MAPBOX_TOKEN);
+      try {
+        await tileJson(`https://api.mapbox.com/v4/mapbox.satellite.json?secure&access_token=${token}`);
+        fromMapbox = true;
+        return {
+          type: 'raster',
+          tiles: [`https://api.mapbox.com/v4/mapbox.satellite/{z}/{x}/{y}@2x.jpg90?access_token=${token}`],
+          tileSize: 512,
+          // (the map stops at 19; where there's nothing that sharp, the next best is stretched)
+          maxzoom: 19,
+          attribution:
+            '© <a href="https://www.mapbox.com/about/maps/" target="_blank">Mapbox</a> © <a href="https://www.openstreetmap.org/copyright" target="_blank">OpenStreetMap</a> <a href="https://apps.mapbox.com/feedback/" target="_blank">Improve this map</a> © <a href="https://www.maxar.com/" target="_blank">Maxar</a>',
+        } as maplibregl.RasterSourceSpecification;
+      } catch (e) {
+        console.warn('Mapbox satellite unavailable', e);
+      }
     }
+    if (MAPTILER_KEY) {
+      try {
+        const tj = await tileJson(`https://api.maptiler.com/tiles/satellite-v2/tiles.json?key=${encodeURIComponent(MAPTILER_KEY)}`);
+        if (!tj.tiles?.length) throw new Error('no tiles in TileJSON');
+        return {
+          type: 'raster',
+          tiles: tj.tiles,
+          tileSize: tj.tileSize ?? 512,
+          minzoom: tj.minzoom ?? 0,
+          maxzoom: tj.maxzoom ?? 20,
+          attribution: tj.attribution,
+        } as maplibregl.RasterSourceSpecification;
+      } catch (e) {
+        console.warn('MapTiler satellite unavailable', e);
+      }
+    }
+    return EOX_IMAGERY;
   })());
 }
 
 // How close the map can get: real-scale aircraft and trains need it (a 40 m airliner
-// is ~20 px at 15), and so does MapTiler's sub-metre imagery; 10 m Sentinel-2 is
+// is ~20 px at 15), and so does sub-metre imagery; 10 m Sentinel-2 is
 // just blur past 15.
 function maxZoomFor() {
-  return state.toggles.flights || state.toggles.trains ? 19 : MAPTILER_KEY ? 18 : 15;
+  return state.toggles.flights || state.toggles.trains ? 19 : state.basemap === 'photo' || MAPBOX_TOKEN || MAPTILER_KEY ? 18 : 15;
 }
 
 const DARK_STYLE = 'https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json';
@@ -287,6 +331,13 @@ const BASEMAPS: Record<Basemap, string | (() => Promise<StyleSpecification>)> = 
       }),
     };
   },
+  // Google's cities, drawn by src/photo/PhotoTiles.ts. Nothing under them: no other map may
+  // be shown with Google's. (The fonts are for our own labels.)
+  photo: async () => {
+    const { glyphs, sprite, sources } = await darkStyle();
+    // (the vector tiles are for the shapes of our water: nothing of them is drawn)
+    return { version: 8, glyphs, sprite, sources: Object.fromEntries(Object.entries(sources).filter(([, s]) => s.type === 'vector')), layers: [{ id: 'background', type: 'background', paint: { 'background-color': 'rgba(0,0,0,0)' } }] };
+  },
   // Satellite imagery (see satelliteSource) under the labels and boundaries of CARTO's
   // dark vector style (the same keyless tiles).
   // Not USGS National Map imagery: it switches from a brown global mosaic to NAIP
@@ -320,7 +371,7 @@ const initialStyle: string | StyleSpecification = await (async () => {
     const st = await def();
     return { ...st, projection: GLOBE_PROJECTION as unknown as maplibregl.ProjectionSpecification };
   } catch {
-    state.basemap = 'light';
+    picked = state.basemap = 'light';
     return BASEMAPS.light as string;
   }
 })();
@@ -340,6 +391,15 @@ const map = new maplibregl.Map({
   canvasContextAttributes: { antialias: false },
 });
 map.addControl(new maplibregl.AttributionControl({ compact: true }), 'bottom-right');
+// Mapbox's terms: its logo stays on the map while its imagery does
+{
+  const logo = Object.assign(document.createElement('a'), { className: 'maplibregl-ctrl mapbox-logo', href: 'https://www.mapbox.com/', target: '_blank', rel: 'noopener', title: 'Mapbox', hidden: true });
+  logo.setAttribute('aria-label', 'Mapbox');
+  map.addControl({ onAdd: () => logo, onRemove: () => logo.remove() }, 'bottom-right');
+  const show = () => void (logo.hidden = !(fromMapbox && state.basemap === 'satellite'));
+  map.on('styledata', show);
+  show();
+}
 // where there's little room the credits start folded to their (i): opened, they cover a strip of map
 if (matchMedia('(max-width: 1180px), (pointer: coarse) and (max-height: 500px)').matches) {
   map.once('load', () => {
@@ -348,7 +408,8 @@ if (matchMedia('(max-width: 1180px), (pointer: coarse) and (max-height: 500px)')
     a?.removeAttribute('open');
   });
 }
-for (const b of document.querySelectorAll<HTMLElement>('#basemap-seg button')) b.classList.toggle('active', b.dataset.v === state.basemap);
+if (!GOOGLE_KEY) document.querySelector('#basemap-seg [data-v=photo]')?.remove();
+for (const b of document.querySelectorAll<HTMLElement>('#basemap-seg button')) b.classList.toggle('active', b.dataset.v === picked);
 
 // (before anything on the map gets a click: while a cross-section is being drawn they're all its own)
 map.on('click', (e) => sectionClick(e));
@@ -360,6 +421,8 @@ const radar = new RadarLayer('radar');
 const volumeLayer = new VolumeLayer();
 if (import.meta.env.DEV) Object.assign(window, { __map: map, __vol: volumeLayer });
 const labelBefore = () => {
+  // (Google's cities have the ground in them: what lies on the ground is drawn first, for them to wear)
+  if (state.basemap === 'photo' && map.getLayer('buildings-3d')) return map.getLayer('sky-behind') ? 'sky-behind' : 'buildings-3d';
   const layers = map.getStyle()?.layers ?? [];
   return layers.find((l) => l.type === 'symbol' || l.id === 'labels')?.id;
 };
@@ -378,7 +441,7 @@ outlook.onUpdate = () => {
 const discussions = new DiscussionLayer(map);
 discussions.onUpdate = () => renderToggles();
 const lightning = new Lightning(map, volumeLayer);
-const ocean = new OceanLayer();
+const ocean = new WaterLayer();
 const night = new NightLayer();
 const clouds = new CloudLayer();
 // live aircraft (ADS-B) and Amtrak trains as 3D models, and Amtrak's network
@@ -402,12 +465,6 @@ map.on('click', 'traffic-pts', (e) => {
 });
 map.on('mouseenter', 'traffic-pts', () => (map.getCanvas().style.cursor = 'pointer'));
 map.on('mouseleave', 'traffic-pts', () => (map.getCanvas().style.cursor = ''));
-let oceanSummary = '';
-ocean.onSummary = (t) => {
-  if (t === oceanSummary) return;
-  oceanSummary = t;
-  renderToggles();
-};
 lightning.onFlashes = (list) => ocean.setFlashes(list);
 if (import.meta.env.DEV) Object.assign(window, { __ocean: ocean, __night: night, __traffic: traffic });
 let lightningCount = 0;
@@ -429,15 +486,73 @@ alerts.onUpdate = (n, severe) => {
 // ---------------------------------------------------------------------------
 // 3D buildings: OpenStreetMap footprints and heights (OpenMapTiles schema), drawn by our
 // own layer (src/render/BuildingLayer.ts): textured facades shaded with the map's own
-// colours, sun shadows, lit windows at night, LOD and an upscaler. Tiles from MapTiler
-// with the key, else OpenFreeMap (no key).
+// colours, sun shadows, lit windows at night, LOD and an upscaler. Tiles from OpenFreeMap
+// (no key, no limit).
 const buildings = new BuildingLayer(
-  MAPTILER_KEY ? `https://api.maptiler.com/tiles/v3/tiles.json?key=${MAPTILER_KEY}` : 'https://tiles.openfreemap.org/planet',
+  'https://tiles.openfreemap.org/planet',
 );
+// Trees, shrubs, grass: drawn along with the buildings
+const plants = new Plants(() => buildings.tilesUrl, GLSL_SHADOW);
+buildings.plants = plants;
+const photo = GOOGLE_KEY ? new PhotoTiles(GOOGLE_KEY, GLSL_SHADOW) : null;
+buildings.photo = photo;
+if (photo) {
+  // (they wear our water where theirs is)
+  photo.water = ocean;
+  ocean.top = { at: (x, y) => photo.topAt(x, y), version: () => photo.surface };
+  // Google's terms: its logo and the credits for what's on screen, always
+  const box = Object.assign(document.createElement('div'), { className: 'maplibregl-ctrl google-credit', hidden: true });
+  const text = document.createElement('span');
+  box.append(Object.assign(new Image(), { src: './google-maps-logo.svg', alt: 'Google Maps' }), text);
+  map.addControl({ onAdd: () => box, onRemove: () => box.remove() }, 'bottom-right');
+  photo.onCredits = (t) => (text.textContent = t);
+  photo.lights.vectors = () => buildings.tilesUrl;
+  photo.onProblem = (t) => {
+    toast(t);
+    if (state.basemap === 'photo') pickBasemap('satellite');
+  };
+  clouds.beforeSky = (g) => photo.noteMap(g);
+  photo.onGround = () => traffic.groundMoved();
+  traffic.zero = () => photo.ground;
+  map.on('styledata', () => (box.hidden = state.basemap !== 'photo'));
+}
+// Light traced through all of it: sun shadows, light bouncing between things, reflections
+// (High and Ultra; the buildings and traffic light themselves otherwise)
+const light = new SceneLight(buildings, { url: 'https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png', maxzoom: 14 });
+volumeLayer.stands = clouds.stands = { glsl: GLSL_STANDS, set: (g, L, unit) => light.stands(g, L, unit) };
+light.water = () => (map.getLayer(ocean.id) ? ocean.surface : undefined);
+light.boxes = (g, args, origin, mpm) => (map.getLayer(traffic.id) ? traffic.boxes(g, args, origin, mpm) : null);
+traffic.light = light;
+light.sky = (gl, args) => {
+  // (Google's cities: the sky comes after the radar, which they wear)
+  if (state.basemap === 'photo') return;
+  clouds.back.render(gl, args);
+  plants.noteGround(gl as WebGL2RenderingContext, map.getZoom());
+};
+if (import.meta.env.DEV) Object.assign(window, { __light: light, __plants: plants, __photo: photo });
 function updateBuildings() {
-  buildings.visible = state.toggles.buildings;
-  buildings.realSun = state.toggles.daynight && state.basemap === 'satellite';
+  light.on = state.toggles.light;
+  light.realSun = state.toggles.daynight && natural();
+  light.time = night.time;
+  light.lift = { satellite: 0.06, photo: 0, gray: 0.1, dark: 0.5, light: 0 }[state.basemap];
+  const cities = state.basemap === 'photo';
+  if (photo) {
+    if (photo.on && !cities) photo.clear(); // (hundreds of MB; back again, it comes from the browser's cache)
+    photo.on = cities;
+    traffic.ground = cities ? (lon, lat) => photo.heightAt(lon, lat) : null;
+    traffic.groundMoved();
+  }
+  clouds.bare = cities;
+  clouds.near = cities && photo ? () => ({ base: photo.ground, scene: light.distances, key: `${photo.version}` }) : null;
+  buildings.visible = state.toggles.buildings && !cities;
+  plants.on = state.toggles.plants;
+  plants.wear = cities ? photo : null;
+  plants.photo = state.basemap === 'satellite';
+  // (natural colours on the photograph; on the plain maps, near to their grays)
+  plants.tone = ({ satellite: [0.8, 1], photo: [0.8, 1], gray: [0.7, 0.3], dark: [0.45, 0.3], light: [1.6, 0.35] } as const)[state.basemap].slice() as [number, number];
+  buildings.realSun = state.toggles.daynight && natural();
   buildings.time = night.time;
+  if (map.getLayer('plants-credit') && (map.getLayoutProperty('plants-credit', 'visibility') !== 'none') !== (plants.on || cities)) map.setLayoutProperty('plants-credit', 'visibility', plants.on || cities ? 'visible' : 'none');
 }
 
 /** The animated sea goes right above the basemap's water fill (or satellite imagery). */
@@ -446,10 +561,11 @@ function attachOcean() {
   // paints the basemap's water in key colours, and ocean turns the difference into the
   // animated sea. All three go above the water fill, the satellite imagery and the
   // terrain's hillshade (its relief would otherwise show the sea floor through the waves).
-  for (const id of [clouds.id, buildings.id, buildings.pre.id, ocean.id, ocean.keyId, ocean.pre.id, night.id, night.roadsId, night.lightsId, night.pre.id]) if (map.getLayer(id)) map.removeLayer(id);
+  for (const id of [clouds.back.id, clouds.id, light.id, light.pre.id, buildings.id, buildings.pre.id, ocean.id, ocean.keyId, ocean.pre.id, night.id, night.roadsId, night.lightsId, night.pre.id]) if (map.getLayer(id)) map.removeLayer(id);
   const layers = map.getStyle().layers;
   let at = -1;
-  let source: string | undefined;
+  // (Google's cities: no map of water under them, only its shapes, for ours)
+  let source = state.basemap === 'photo' ? Object.entries(map.getStyle().sources).find(([, s]) => s.type === 'vector')?.[0] : undefined;
   for (let i = 0; i < layers.length; i++) {
     const l = layers[i];
     const sl = 'source-layer' in l ? l['source-layer'] : undefined;
@@ -467,6 +583,11 @@ function attachOcean() {
   if (state.basemap === 'satellite') {
     try {
       if (!map.getSource(night.lightsSource)) map.addSource(night.lightsSource, NIGHT_LIGHTS_SOURCE);
+      // (draws nothing: it's how the map's credits name where the plants come from, while they show)
+      if (!map.getSource('plants-credit')) {
+        map.addSource('plants-credit', { type: 'geojson', data: emptyFC(), attribution: PLANTS_CREDIT });
+        map.addLayer({ id: 'plants-credit', type: 'circle', source: 'plants-credit', minzoom: 13.4, layout: { visibility: plants.on ? 'visible' : 'none' } });
+      }
       map.addLayer(night.pre, before);
       map.addLayer(night.lightsLayer(), before);
       if (source) map.addLayer(night.roadsLayer(source), before);
@@ -491,13 +612,16 @@ function attachOcean() {
     map.addLayer(ocean.keyLayer(source), before);
     map.addLayer(ocean, before);
   }
+  map.addLayer(light.pre, before);
   // 3D buildings on the ground, over the night and the sea, under the clouds, labels and
   // the traffic (which goes on top of everything)
   try {
     // (their own materials everywhere: tinting them from a capture of the imagery on
     // screen gave blotchy roofs, and a different look at the screen's edges, where the
     // capture ran out)
+    map.addLayer(clouds.back, before);
     map.addLayer(buildings, before);
+    map.addLayer(light, before);
     // street names and house numbers lie flat on the ground: under the buildings, which
     // would otherwise wear them like stickers
     for (const l of map.getStyle().layers) {
@@ -506,7 +630,7 @@ function attachOcean() {
     }
   } catch (e) {
     console.error('building layer failed', e);
-    for (const id of [buildings.id, buildings.pre.id]) if (map.getLayer(id)) map.removeLayer(id);
+    for (const id of [clouds.back.id, light.id, buildings.id, buildings.pre.id]) if (map.getLayer(id)) map.removeLayer(id);
   }
   // real clouds over the ground, the night and the sea, under borders, labels and radar
   try {
@@ -526,11 +650,12 @@ let skyKey = '';
 function applySky(force = true) {
   let [skyC, horC, fogC]: (maplibregl.ExpressionSpecification | string)[] = {
     satellite: ['#0c0e13', '#262a33', '#141416'],
+    photo: ['#0c0e13', '#262a33', '#141416'],
     gray: ['#2c2e32', '#55585d', '#55585d'],
     dark: ['#0a0b0d', '#1d2024', '#121315'],
     light: ['#cfd8e6', '#eef2f7', '#e9edf2'],
   }[state.basemap];
-  if (state.basemap === 'satellite') {
+  if (natural()) {
     const c = map.getCenter();
     const sun = state.toggles.daynight ? sunLocal(sunEcef(night.time), c.lat, c.lng) : ([0.35, 0.3, 0.88] as [number, number, number]);
     const k = skyColors(sun);
@@ -542,11 +667,15 @@ function applySky(force = true) {
     horC = z('#262a33', k.horizon);
     fogC = z('#141416', k.horizon);
   } else if (!force) return;
+  // (theirs ends where the flat map would)
+  clouds.gap = typeof horC === 'string' ? ([1, 3, 5].map((i) => parseInt((horC as string).slice(i, i + 2), 16) / 255) as [number, number, number]) : null;
   map.setSky({
     'sky-color': skyC,
     'horizon-color': horC,
-    'fog-color': fogC,
-    'fog-ground-blend': 0.55,
+    // (Google's cities have haze of their own: MapLibre's fog is a flat sheet that would cut
+    // through whatever ground is lower)
+    'fog-color': state.basemap === 'photo' ? 'rgba(0,0,0,0)' : fogC,
+    'fog-ground-blend': state.basemap === 'photo' ? 1 : 0.55,
     'horizon-fog-blend': 0.75,
     'sky-horizon-blend': 0.6,
     'atmosphere-blend': ['interpolate', ['linear'], ['zoom'], 0, 0.9, 4.5, 0.75, 6.5, 0],
@@ -562,7 +691,7 @@ let atmoSunKey = '';
 function updateAtmosphereSun(force = false) {
   const t = night.time;
   if (!force && Math.abs(t - atmoSunAt) < 60000 && atmoSunKey.endsWith(`|${map.getZoom() >= 11}`)) return;
-  const real = state.toggles.daynight && state.basemap === 'satellite';
+  const real = state.toggles.daynight && natural();
   // close in, the light shades the terrain: the sun over the view, in the
   // local frame (azimuth from north, angle from the zenith). Zoomed out it places the
   // globe's atmosphere glow, in the planet frame.
@@ -612,7 +741,7 @@ function attachLayers() {
   if (JSON.stringify(proj?.type) !== JSON.stringify(GLOBE_PROJECTION.type))
     map.setProjection(GLOBE_PROJECTION as unknown as maplibregl.ProjectionSpecification);
   applySky();
-  ocean.realSun = state.toggles.daynight && state.basemap === 'satellite';
+  ocean.realSun = state.toggles.daynight && natural();
   updateAtmosphereSun(true);
   attachOcean();
   const before = labelBefore();
@@ -697,6 +826,14 @@ function attachLayers() {
   // vectors, cross-section line) onto the terrain in an extra pass; one after the
   // volume would redraw the fogged terrain over the clouds toward the horizon.
   map.moveLayer(volumeLayer.id);
+  // Google's ground isn't flat: what's painted on the map goes under it, and it wears that as
+  // it does radar (a flat sheet would disappear into every hill)
+  if (state.basemap === 'photo' && !map.getSource('plants-credit')) {
+    map.addSource('plants-credit', { type: 'geojson', data: emptyFC(), attribution: PLANTS_CREDIT_WORN });
+    map.addLayer({ id: 'plants-credit', type: 'circle', source: 'plants-credit', minzoom: 13.4 });
+  }
+  if (state.basemap === 'photo' && map.getLayer('sky-behind'))
+    for (const id of map.getLayersOrder()) if (id !== ocean.keyId && ['fill', 'line', 'circle'].includes(map.getLayer(id)!.type)) map.moveLayer(id, 'sky-behind');
   applyToggles();
   updateRings();
   apply3D(false);
@@ -980,8 +1117,10 @@ const TOGGLES: { key: keyof typeof state.toggles; label: string; meta?: () => st
   },
   { key: 'outlook', label: 'SPC outlooks', meta: () => (state.toggles.outlook ? outlookHeadline() : 'severe storms · fire weather') },
   { key: 'clouds', label: 'Satellite clouds (3D)', meta: () => (clouds.radar ? 'hidden under radar · ' : '') + (clouds.data.status ? `${clouds.data.status} · ${clouds.data.source || 'GOES'}` : 'GOES + GFS') },
-  { key: 'buildings', label: '3D buildings', meta: () => `zoom 14+ · OpenStreetMap · ${MAPTILER_KEY ? 'MapTiler' : 'OpenFreeMap'}` },
-  { key: 'ocean', label: 'Ocean waves', meta: () => (oceanSummary ? `${oceanSummary} · Open-Meteo` : 'Open-Meteo') },
+  { key: 'buildings', label: '3D buildings', meta: () => 'zoom 14+ · OpenStreetMap · OpenFreeMap' },
+  { key: 'plants', label: 'Trees & plants (3D)', meta: () => 'zoom 14+ · ESA WorldCover · NLCD · OpenStreetMap' },
+  { key: 'light', label: 'Traced light', meta: () => (light.quality ? 'shadows, bounced light, reflections' : 'needs High or Ultra graphics') },
+  { key: 'ocean', label: 'Water', meta: () => 'simulated seas, lakes, rivers' },
   { key: 'sweep', label: 'Live radar sweep', siteOnly: true },
   { key: 'underlay', label: 'National mosaic underlay', siteOnly: true },
   { key: 'rings', label: 'Range rings', siteOnly: true },
@@ -991,7 +1130,7 @@ const TOGGLES: { key: keyof typeof state.toggles; label: string; meta?: () => st
 const QUICK: { key: keyof typeof state.toggles; label: string; meta?: () => string }[] = [
   { key: 'sites', label: 'Radar sites' },
   { key: 'lightning', label: 'Lightning', meta: () => (lightningCount ? `${lightningCount} / 5 min · GOES` : 'GOES') },
-  { key: 'daynight', label: 'Day & night', meta: () => (state.basemap === 'satellite' ? 'real sun · NASA night lights' : 'satellite map') },
+  { key: 'daynight', label: 'Day & night', meta: () => (state.basemap === 'photo' ? 'real sun' : state.basemap === 'satellite' ? 'real sun · NASA night lights' : 'satellite map') },
   { key: 'flights', label: 'Live flights (3D)', meta: () => (state.toggles.flights && traffic.flights.status ? `${traffic.flights.status} · ADS-B` : 'ADS-B · adsb.fi') },
   { key: 'trains', label: 'Amtrak trains (3D)', meta: () => (state.toggles.trains && traffic.amtrak.status ? `${traffic.amtrak.status} · Amtraker` : 'Amtraker · NTAD routes') },
 ];
@@ -1065,7 +1204,7 @@ function applyToggles() {
   traffic.setFlights(state.toggles.flights);
   traffic.setTrains(state.toggles.trains);
   map.setMaxZoom(maxZoomFor());
-  ocean.realSun = state.toggles.daynight && state.basemap === 'satellite';
+  ocean.realSun = state.toggles.daynight && natural();
   updateAtmosphereSun(true);
   $('warn-count').classList.toggle('hidden', !state.toggles.alerts || !alertCount);
   for (const id of ['sites-dot', 'sites-label'])
@@ -1228,7 +1367,9 @@ $('dbz-out').addEventListener('click', () => setDbz([DBZ_MIN, DBZ_MAX]));
 
 // Graphics quality: Auto picks a tier from the GPU's name (WebGL reports it; the user
 // agent doesn't), then the ocean adapts its shading resolution to the frame rate.
-volumeLayer.water = () => ({ water: ocean.surface, solid: map.getLayer(buildings.id) ? buildings.cover : undefined });
+// (on Google's cities the water is part of the buildings' picture, and nothing stands in front of it there)
+volumeLayer.far = () => (state.basemap === 'photo' ? light.far : [0, 0]);
+volumeLayer.water = () => (light.photoWater ? { water: light.photoWater } : { water: ocean.surface, solid: map.getLayer(buildings.id) ? buildings.cover : undefined });
 let gfxSetting: GfxSetting = savedGfx();
 /** the Volume panel's own resolution (0: as the graphics preset has it) */
 let volQuality = 0;
@@ -1253,8 +1394,25 @@ function applyGfx() {
   // and the shadow map
   buildings.maxScale = by(1, 1, 0.85, 0.6, 0.75);
   buildings.minScale = by(0.75, 0.6, 0.5, 0.4, 0.4);
+  buildings.cladSize = by(512, 512, 512, 256, 256);
+  buildings.temporal = tier !== 'low' && tier !== 'perf';
   buildings.maxTiles = by(64, 64, 44, 28, 24);
+  traffic.skinScale = by(1, 1, 1, 0.5, 0.5);
+  plants.most = by(450000, 220000, 90000, 30000, 18000);
+  if (photo) {
+    photo.pixels = by(14, 20, 28, 42, 48);
+    photo.budget = by(1100, 700, 450, 250, 250) * 2 ** 20;
+  }
+  plants.maxTiles = by(32, 24, 16, 8, 6);
+  plants.grass = by(1, 0.8, 0.3, 0, 0);
+  if (photo) {
+    photo.lights.most = by(40, 24, 16, 8, 6);
+    photo.lights.size = by(1024, 1024, 512, 512, 512) as 512 | 1024;
+  }
+  plants.detail = by(1024, 1024, 512, 512, 512);
   buildings.shadowSize = by(2048, 2048, 2048, 1024, 1024);
+  light.quality = p.light;
+  light.exporting = false;
   volGfx = p.volume;
   volumeLayer.quality = volQuality || volGfx.quality;
   volumeLayer.moving = volGfx.moving;
@@ -1279,13 +1437,45 @@ $('gfx-seg').addEventListener('click', (e) => {
 applyGfx();
 
 $('basemap-seg').addEventListener('click', (e) => {
-  const b = (e.target as HTMLElement).closest('button');
-  if (!b || b.dataset.v === state.basemap) return;
-  state.basemap = b.dataset.v as typeof state.basemap;
-  saveSettings();
-  for (const x of $('basemap-seg').querySelectorAll('button')) x.classList.toggle('active', x === b);
-  setBasemap(state.basemap);
+  const v = (e.target as HTMLElement).closest('button')?.dataset.v as Basemap | undefined;
+  if (!v || v === picked) return;
+  if (v === 'photo') toPhotoreal();
+  else pickBasemap(v);
 });
+function pickBasemap(name: Basemap) {
+  picked = name;
+  saveSettings();
+  for (const x of $('basemap-seg').querySelectorAll<HTMLElement>('button')) x.classList.toggle('active', x.dataset.v === name);
+  if (name === 'photo') {
+    photo?.retry();
+    if (state.basemap !== 'photo' && map.getZoom() < PHOTO_ZOOM) name = 'satellite'; // (see followZoom)
+  }
+  showBasemap(name);
+}
+function showBasemap(name: Basemap) {
+  if (name === state.basemap) return;
+  state.basemap = name;
+  void setBasemap(name);
+  map.setMaxZoom(maxZoomFor());
+}
+/** Photoreal by the city nearest the middle of the map; closer in already, right there. Or at a given place. */
+function toPhotoreal(at?: { lng: number; lat: number; bearing?: number }) {
+  const c = map.getCenter(), z = map.getZoom();
+  if (!at && z < 8) {
+    const far = (o: (typeof CITIES)[number]) => Math.hypot((((o[1] - c.lng + 540) % 360) - 180) * Math.cos((c.lat * Math.PI) / 180), o[2] - c.lat);
+    const [name, lng, lat, bearing] = CITIES.reduce((a, b) => (far(b) < far(a) ? b : a));
+    at = { lng, lat, bearing };
+    toast(`Photoreal is for close up: ${name}`);
+  }
+  if (at || z < 13) map.jumpTo({ center: at ?? c, zoom: 15.3, pitch: 62, bearing: at?.bearing ?? map.getBearing() });
+  pickBasemap('photo');
+}
+const followZoom = () => {
+  if (picked !== 'photo') return;
+  const z = map.getZoom();
+  if (state.basemap === 'photo' ? z < PHOTO_ZOOM : z > PHOTO_ZOOM + 0.5) showBasemap(state.basemap === 'photo' ? 'satellite' : 'photo');
+};
+map.on('zoomend', followZoom);
 
 async function setBasemap(name: Basemap) {
   const def = BASEMAPS[name];
@@ -1796,8 +1986,10 @@ function updateTimeUI() {
   setText($('tl-clock'), fmtTime(f.time));
   setText($('tl-date'), DATE_FMT.format(d) + ' · ' + d.toISOString().slice(11, 16) + 'Z');
   const badge = $('tl-badge');
-  badge.textContent = f.kind === 'obs' ? 'OBSERVED' : f.kind === 'nowcast' ? 'NOWCAST' : 'HRRR';
-  badge.className = `badge ${f.kind === 'obs' ? '' : 'fc'}`;
+  // Only forecast frames are marked; past radar needs no tag.
+  badge.style.display = f.kind === 'obs' ? 'none' : '';
+  badge.textContent = f.kind === 'nowcast' ? 'NOWCAST' : 'HRRR';
+  badge.className = 'badge fc';
   const lastObs = state.obs[state.obs.length - 1]?.time ?? f.time;
   const ref = f.kind === 'obs' ? state.archiveEnd ?? Date.now() : lastObs;
   const mins = Math.round((f.kind === 'obs' ? ref - f.time : f.time - ref) / 60000);
@@ -2372,6 +2564,7 @@ async function refreshInspector() {
 // (tilting the map) doesn't open it.
 
 const ICON = {
+  city: '<svg viewBox="0 0 24 24"><path d="M4 20.5V9.5l6-3v14M10 20.5v-17h9v17M2.5 20.5h19" /><path d="M13 7.5h3M13 11.5h3M13 15.5h3" /></svg>',
   sounding: '<svg viewBox="0 0 24 24"><path d="M4 3.5v17h16" /><path d="M15 17.5 12.5 13l1.5-3-4-6M10 17.5 8 13.5l.5-3" /></svg>',
   text: '<svg viewBox="0 0 24 24"><rect x="5" y="3.5" width="14" height="17" rx="2.5" /><path d="M8.5 8.5h7M8.5 12h7M8.5 15.5h4" /></svg>',
   radar: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="2" /><path d="M7.8 16.2a6 6 0 0 1 0-8.4M16.2 7.8a6 6 0 0 1 0 8.4M5 19a10 10 0 0 1 0-14M19 5a10 10 0 0 1 0 14" /></svg>',
@@ -2502,6 +2695,7 @@ function openMapMenu(x: number, y: number, lngLat: maplibregl.LngLat, point: map
     'sep',
     { icon: ICON.centre, label: 'Center map here', action: () => map.easeTo({ center: lngLat, duration: 600 }) },
     { icon: ICON.zoom, label: 'Zoom in here', action: () => map.easeTo({ center: lngLat, zoom: Math.min(map.getMaxZoom(), map.getZoom() + 2), duration: 700 }) },
+    ...(photo && state.basemap !== 'photo' ? [{ icon: ICON.city, label: 'See it in Photoreal', action: () => toPhotoreal(lngLat.wrap()) }] : []),
     {
       icon: ICON.forecast,
       label: 'NWS forecast',
@@ -3314,7 +3508,12 @@ const demSource = (tileSize = 256): maplibregl.RasterDEMSourceSpecification => (
 
 function apply3D(animate: boolean) {
   const on = state.terrain3d;
-  if (on) {
+  // (Google's cities come with their own ground)
+  const flat = state.basemap === 'photo';
+  if (flat) {
+    if (map.getTerrain()) map.setTerrain(null);
+    if (animate) map.easeTo({ pitch: on ? 60 : 0, duration: 1200 });
+  } else if (on) {
     if (!map.getSource('dem')) map.addSource('dem', demSource(512));
     if (!map.getSource('dem-shade')) map.addSource('dem-shade', demSource());
     if (!map.getLayer('hillshade')) {
@@ -3326,7 +3525,7 @@ function apply3D(animate: boolean) {
           dark: [0.45, '#000000', '#4a4a50', '#0c0c0e'],
           light: [0.3, '#8a8f99', '#ffffff', '#b0b4bc'],
         } as const
-      )[state.basemap];
+      )[state.basemap as Exclude<Basemap, 'photo'>];
       map.addLayer(
         {
           id: 'hillshade',
@@ -3354,8 +3553,8 @@ function apply3D(animate: boolean) {
     if (animate) map.easeTo({ pitch: 0, bearing: 0, duration: 900 });
   }
   // under the volume, the 2D scan lies flat on the ground as a floor
-  radar.zmode = on ? (volumeLayer.visible || state.radarZ === 'ground' ? 2 : 1) : 0;
-  radar.exaggeration = on ? state.exag : 1;
+  radar.zmode = on && !flat ? (volumeLayer.visible || state.radarZ === 'ground' ? 2 : 1) : 0;
+  radar.exaggeration = on && !flat ? state.exag : 1;
   radar.terrainChanged();
   $('tool-3d').classList.toggle('on', on);
   $<HTMLInputElement>('t3d').checked = on;
@@ -3413,7 +3612,7 @@ function parkEmptySources() {
   };
   for (const id of map.getLayersOrder()) {
     const l = st._layers[id];
-    if (!l?.source) continue;
+    if (!l?.source || id === 'plants-credit') continue; // (that one's empty on purpose)
     const park = isEmpty(l.source);
     if (park && !parkedZoom.has(id)) {
       parkedZoom.set(id, l.minzoom ?? 0);
@@ -3957,8 +4156,8 @@ setInterval(() => {
   const t = isLiveView() || !f ? Math.floor(Date.now() / LIVE_SUN_STEP) * LIVE_SUN_STEP : f.kind === 'obs' ? f.time : volTargetTime();
   if (t !== night.time) map.triggerRepaint();
   ocean.time = night.time = t;
-  clouds.realSun = state.toggles.daynight && state.basemap === 'satellite';
-  clouds.sky = state.basemap === 'satellite';
+  clouds.realSun = state.toggles.daynight && natural();
+  clouds.sky = natural();
   if (map.isStyleLoaded() || map.getStyle()) {
     try {
       applySky(false);
@@ -3968,12 +4167,13 @@ setInterval(() => {
   }
   clouds.stormClouds = vol.on && vol.field === 'mix' && volumeLayer.visible;
   // (its waves' shape, for the storms' reflections)
-  const mirror = volGfx.bounce && clouds.stormClouds;
+  const mirror = light.active || (volGfx.bounce && clouds.stormClouds);
   if (mirror !== ocean.mirror) ocean.mirror = mirror;
+  light.wantWater = volGfx.bounce && clouds.stormClouds;
   player.setDetail(volGfx.bounce);
   const radarOn = radarInView();
   if (radarOn !== clouds.radar) {
-    clouds.radar = radarOn;
+    clouds.radar = plants.radar = radarOn;
     renderToggles();
   }
   const cloudStatus = clouds.data.status;
@@ -4062,6 +4262,7 @@ const renderHost: RenderHost = {
     volumeLayer.budget = 0;
     ocean.scale = ocean.maxScale = ocean.stillScale = 1;
     buildings.maxScale = buildings.minScale = 1;
+    light.exporting = true;
     clouds.scale = 1;
     clouds.steps = 72;
     clouds.lite = false;
@@ -4081,7 +4282,7 @@ const renderHost: RenderHost = {
   end: () => putBack?.(),
   show(index, time, clock) {
     showIndex(index);
-    ocean.time = night.time = buildings.time = time;
+    ocean.time = night.time = buildings.time = light.time = time;
     ocean.clock = clock;
     warningHistory.show(time);
     clouds.update(time, false);
@@ -4089,7 +4290,7 @@ const renderHost: RenderHost = {
     updateAtmosphereSun();
   },
   loaded() {
-    if (!mosaicFrames.ready || !hrrrFrames.ready || !radar.ready || !buildings.ready) return false;
+    if (!mosaicFrames.ready || !hrrrFrames.ready || !radar.ready || !buildings.ready || !light.settled || !ocean.ready) return false;
     if (warningHistory.on && !map.isSourceLoaded(WARNING_SOURCE)) return false;
     for (const [id, src] of Object.entries(map.getStyle().sources))
       if (/^(raster|vector)/.test(src.type) && !/^(mosaic|hrrr)-/.test(id) && !sourceLoaded(id)) return false;
@@ -4114,12 +4315,19 @@ const renderHost: RenderHost = {
     warningHistory.show(f[state.index]?.time ?? f[0].time);
   },
   density: () => vol.density,
-  mirror: (on) => void (ocean.mirror = on || (volGfx.bounce && vol.on && vol.field === 'mix')),
+  mirror: (on) => void (ocean.mirror = on || light.active || (volGfx.bounce && vol.on && vol.field === 'mix')),
   water: volumeLayer.water,
   baseKm: () => vol.th.mix,
 };
 
 function renderVideo() {
+  if (state.basemap === 'photo') {
+    // (Google allows no videos of its map, bar short adverts)
+    toast("Google's map can't be in videos: this one will use Satellite");
+    map.once('style.load', () => setTimeout(renderVideo, 300));
+    pickBasemap('satellite');
+    return;
+  }
   if (state.none || allFrames().length < 2) return toast('Pick a product with a few frames on the timeline first');
   const cloudsOn = vol.on && vol.field === 'mix';
   // ray tracing: the clouds product, on a graphics card that's up to it
@@ -4241,6 +4449,7 @@ setMenus([
       { label: 'Radar Height', disabled: !state.terrain3d, sub: () => segItems('t3d-z', { beam: 'True Beam Height', ground: 'On the Ground' }) },
       'sep',
       { label: 'Basemap', sub: () => segItems('basemap-seg') },
+      ...(photo ? [{ label: 'Photoreal City', sub: () => CITIES.map(([label, lng, lat, bearing]) => ({ label, action: () => toPhotoreal({ lng, lat, bearing }) })) }] : []),
       { label: 'Graphics', sub: () => segItems('gfx-seg', { balanced: 'Balanced', perf: 'Performance' }) },
       'sep',
       {
@@ -4317,8 +4526,10 @@ setMenus([
       layerItem('sites', 'Radar Sites'),
       'sep',
       layerItem('clouds', 'Satellite Clouds'),
-      layerItem('ocean', 'Ocean Waves'),
+      layerItem('ocean', 'Water'),
       layerItem('buildings', '3D Buildings'),
+      layerItem('plants', 'Trees & Plants'),
+      layerItem('light', 'Traced Light'),
       layerItem('daynight', 'Day & Night'),
       'sep',
       ...(['sweep', 'underlay', 'rings'] as const).map((k) => ({ ...(layerItem(k, { sweep: 'Live Radar Sweep', underlay: 'National Mosaic Underlay', rings: 'Range Rings' }[k]) as object), disabled: state.mode !== 'site' }) as BarEntry),

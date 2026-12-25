@@ -6,6 +6,8 @@
 // 3060", "Intel(R) Iris(TM) Plus"). That picks a starting tier; from there the heavy
 // passes (the ocean's shading) adapt their resolution to measured frame times.
 
+import type { LightQuality } from './render/SceneLight.ts';
+
 export type GfxTier = 'ultra' | 'high' | 'balanced' | 'low' | 'perf';
 export type GfxSetting = 'auto' | GfxTier;
 
@@ -26,6 +28,8 @@ export interface GfxProfile {
    * reflections in water (SSR), light between clouds and ground (SSGI) and finer grids
    */
   volume: { quality: number; moving: number; steps: number; step: number; detail: 0 | 1 | 2; budget: number; bounce: boolean };
+  /** light traced through the ground, buildings and traffic (src/render/SceneLight.ts); null: none */
+  light: LightQuality | null;
 }
 
 /** The saved choice. (What used to be called Ultra is Performance now.) */
@@ -90,16 +94,19 @@ export function profile(tier: GfxTier): GfxProfile {
       return {
         tier, pixelRatio: dpr, ocean: { scale: 1, min: 0.6, max: 1, fps: 60, still: 1 },
         volume: { quality: 1, moving: 0.6, steps: 1400, step: 0.1, detail: 2, budget: 20, bounce: true },
+        light: { rays: 3, scale: 0.6, min: 0.4, smooth: 4, budget: 8 },
       };
     case 'high':
       return {
         tier, pixelRatio: dpr, ocean: { scale: 0.75, min: 0.45, max: 1, fps: 60, still: 1 },
         volume: { quality: 0.75, moving: 0.45, steps: 900, step: 0.2, detail: 1, budget: 12, bounce: false },
+        light: { rays: 1, scale: 0.5, min: 0.3, smooth: 4, budget: 4 },
       };
     case 'balanced':
       return {
         tier, pixelRatio: dpr, ocean: { scale: 0.5, min: 0.3, max: 0.75, fps: 30, still: 1 },
         volume: { quality: 0.6, moving: 0.35, steps: 600, step: 0.25, detail: 0, budget: 0, bounce: false },
+        light: null,
       };
     case 'low':
       // a retina canvas has 4× the pixels of a 1× one: draw the map at ~1.25× and let
@@ -107,6 +114,7 @@ export function profile(tier: GfxTier): GfxProfile {
       return {
         tier, pixelRatio: Math.min(dpr, 1.25), ocean: { scale: 0.4, min: 0.25, max: 0.5, fps: 24, still: 0.75 },
         volume: { quality: 0.5, moving: 0.35, steps: 500, step: 0.3, detail: 0, budget: 0, bounce: false },
+        light: null,
       };
     case 'perf':
       // Performance: every feature, at the least it can cost. The map draws at 1×
@@ -116,6 +124,7 @@ export function profile(tier: GfxTier): GfxProfile {
       return {
         tier, pixelRatio: Math.min(dpr, 1), ocean: { scale: 0.32, min: 0.22, max: 0.42, fps: 20, still: 0.5 },
         volume: { quality: 0.35, moving: 0.3, steps: 350, step: 0.4, detail: 0, budget: 0, bounce: false },
+        light: null,
       };
   }
 }

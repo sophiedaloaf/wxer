@@ -46,7 +46,8 @@ vec3 pbrSun(vec3 s) {
   return c * up * mix(1.4, 3.4, smoothstep(0.0, 0.5, s.z));
 }
 
-vec3 pbrShade(Material m, vec3 n, vec3 v, vec3 s) {
+/** the sun's light off a surface, with nothing in its way */
+vec3 pbrSunlit(Material m, vec3 n, vec3 v, vec3 s) {
   float day = smoothstep(-0.12, 0.06, s.z);
   vec3 F0 = mix(m.f0, m.albedo, m.metal);
   vec3 diffC = m.albedo * (1.0 - m.metal);
@@ -54,7 +55,6 @@ vec3 pbrShade(Material m, vec3 n, vec3 v, vec3 s) {
   float a = max(m.rough * m.rough, 0.003);
   float a2 = a * a;
 
-  // the sun
   vec3 col = vec3(0.0);
   float NoL = dot(n, s);
   if (NoL > 0.0 && day > 0.0) {
@@ -67,8 +67,14 @@ vec3 pbrShade(Material m, vec3 n, vec3 v, vec3 s) {
     vec3 F = F0 + (1.0 - F0) * pow(1.0 - VoH, 5.0);
     // (the sun is a disc, not a point: cap the peak so mirror glints don't turn to fireflies)
     vec3 spec = min(D * G / max(4.0 * NoV * NoL, 1e-4), 60.0) * F;
-    col += ((1.0 - F) * diffC / PBR_PI + spec) * pbrSun(s) * NoL * pbrSunVis;
+    col += ((1.0 - F) * diffC / PBR_PI + spec) * pbrSun(s) * NoL;
   }
+  return col;
+}
+
+/** light arriving from all round an open spot, on a surface facing n */
+vec3 pbrIrr(vec3 n, vec3 s) {
+  float day = smoothstep(-0.12, 0.06, s.z);
 
   // sky light: a surface sees the share (1 + n.z) / 2 of the sky dome, the rest is ground.
   // The sky part is the dome's average radiance around the normal (sampled halfway between
@@ -81,10 +87,17 @@ vec3 pbrShade(Material m, vec3 n, vec3 v, vec3 s) {
   vec3 irr = mix(grd, skyAvg, 0.5 + 0.5 * n.z);
   // night: moonlight from above and the city's glow from below
   irr += (vec3(0.010, 0.012, 0.018) * (0.6 + 0.4 * n.z) + vec3(0.020, 0.013, 0.006) * (0.6 - 0.4 * n.z)) * (1.0 - day);
+  return irr;
+}
+
+/** all the light but the sun's: irr arriving on the surface, env seen mirrored in it */
+vec3 pbrAround(Material m, vec3 n, vec3 v, vec3 irr, vec3 env) {
+  vec3 F0 = mix(m.f0, m.albedo, m.metal);
+  vec3 diffC = m.albedo * (1.0 - m.metal);
+  float NoV = max(dot(n, v), 1e-3);
 
   // reflection of the environment: sharp when smooth, toward the irradiance when rough
-  vec3 r = reflect(-v, n);
-  vec3 envR = mix(pbrEnv(r, s), irr, smoothstep(0.1, 0.75, m.rough));
+  vec3 envR = mix(env, irr, smoothstep(0.1, 0.75, m.rough));
   // (a blurred reflection takes in haze and the bright sky round the sun: paler than the
   // sky in any one direction)
   envR = mix(envR, vec3(dot(envR, vec3(0.2126, 0.7152, 0.0722))), smoothstep(0.1, 0.6, m.rough) * 0.6);
@@ -93,13 +106,22 @@ vec3 pbrShade(Material m, vec3 n, vec3 v, vec3 s) {
   // edge-on, as in a tilted city view, wash out with a sky-coloured sheen)
   float rs = (1.0 - m.rough) * (1.0 - m.rough);
   vec3 Fe = F0 + (max(vec3(1.0 - m.rough), F0) - F0) * pow(1.0 - NoV, 5.0) * rs;
-  col += (diffC * (1.0 - Fe) * irr + Fe * envR) * m.ao;
-  return col + m.emit;
+  return (diffC * (1.0 - Fe) * irr + Fe * envR) * m.ao;
+}
+
+vec3 pbrShade(Material m, vec3 n, vec3 v, vec3 s) {
+  return pbrSunlit(m, n, v, s) * pbrSunVis + pbrAround(m, n, v, pbrIrr(n, s), pbrEnv(reflect(-v, n), s)) + m.emit;
 }
 
 /** linear → display, matched to the satellite map (its imagery tops out at ~72 %) */
 vec3 pbrDisplay(vec3 c) {
   c = 1.0 - exp(-c * 1.35);
   return pow(c, vec3(1.0 / 2.2));
+}
+/** the light a surface must send for a sheet drawn over it (radar, warnings: colour, cover) to show as on a flat map: mixed with the picture, not added to it. scene: what it sends without one */
+vec3 pbrSheet(vec4 sheet, vec3 scene) {
+  if (sheet.a <= 0.0) return vec3(0.0);
+  vec3 want = mix(pbrDisplay(scene), min(sheet.rgb, 1.0), sheet.a);
+  return max(-log(1.0 - min(pow(want, vec3(2.2)), 0.97)) / 1.35 - scene * (1.0 - sheet.a), 0.0);
 }
 `;
